@@ -7,6 +7,9 @@ public protocol WindowsChatService {
     func fetchMessages(channelID: String, before: Int?, after: Int?, limit: Int) async throws -> [Message]
     func fetchUnreadCount(channelID: String, after: Int, excludingProfileID: String) async throws -> Int
     func sendMessage(channelID: String, text: String, imageSignedIDs: [String], idempotentKey: String) async throws -> Message
+    func addReaction(messageID: Int, emoji: String) async throws -> Message
+    func removeReaction(messageID: Int, emoji: String) async throws -> Message
+    func reactions(messageID: Int) async throws -> [MessageReaction]
     func markRead(membershipID: String, messageID: Int) async throws -> Membership
     func searchMessages(channelID: String, query: String) async throws -> [Message]
 }
@@ -16,6 +19,18 @@ public protocol WindowsImageService: Sendable {
     func uploadImage(data: Data, fileName: String, mimeType: String) async throws -> ImageUpload
 }
 extension APIClient: WindowsImageService {}
+
+@MainActor
+protocol WindowsRealtimeClient: AnyObject {
+    var onEvent: ((RealtimeEvent) -> Void)? { get set }
+    var onHTML: ((String) -> Void)? { get set }
+    var onStateChange: ((RealtimeConnectionState) -> Void)? { get set }
+    func connect(baseURL: URL, accessToken: String, channelIDs: [String])
+    func disconnect()
+    func updateSubscriptions(channelIDs: [String])
+    func resumeMessages(channelID: String, afterID: Int) async throws
+}
+extension RealtimeClient: WindowsRealtimeClient {}
 
 public struct WindowsComposerImage: Identifiable, Sendable {
     public let id: UUID
@@ -105,7 +120,7 @@ public final class WindowsChatStore {
     private let imageServiceOverride: (any WindowsImageService)?
     private var imageService: (any WindowsImageService)?
     private var imageUploadTasks: [UUID: Task<Void, Never>] = [:]
-    private let realtime = RealtimeClient()
+    private let realtime: any WindowsRealtimeClient
     private var client: (any WindowsChatService)?
     private var serverURL: URL?
     private var pinsKey: String?
@@ -120,22 +135,39 @@ public final class WindowsChatStore {
     private var pendingSends: [String: (text: String, signedIDs: [String], key: String)] = [:]
     private var readCursors: [String: Int] = [:]
     private var readInFlight: Set<String> = []
+    private var reactionInFlight: Set<String> = []
     private var readFailures: [String: Date] = [:]
     private var revisions: [Int: Int] = [:]
+    private var loadedRevisions: [Int: Int] = [:]
     private var knownMessageIDs: Set<Int> = []
+    private var deferredUpdates: [Int: (message: Message, revision: Int)] = [:]
+    private var deferredUpdateOrder: [Int] = []
+    private static let maximumDeferredUpdates = 200
     private var revision = 0
     private var refreshInFlight = false
 
-    public init(usesRealtime: Bool = true, defaults: UserDefaults = .standard,
-                imageService: (any WindowsImageService)? = nil,
-                makeClient: @escaping (URL, String) -> any WindowsChatService = { APIClient(baseURL: $0, token: $1) }) {
+    public convenience init(usesRealtime: Bool = true, defaults: UserDefaults = .standard,
+                            imageService: (any WindowsImageService)? = nil,
+                            makeClient: @escaping (URL, String) -> any WindowsChatService = { APIClient(baseURL: $0, token: $1) }) {
+        self.init(usesRealtime: usesRealtime, defaults: defaults, imageService: imageService,
+                  realtime: RealtimeClient(), makeClient: makeClient)
+    }
+
+    init(usesRealtime: Bool, defaults: UserDefaults, imageService: (any WindowsImageService)?,
+         realtime: any WindowsRealtimeClient,
+         makeClient: @escaping (URL, String) -> any WindowsChatService) {
         self.makeClient = makeClient
         self.usesRealtime = usesRealtime
         self.defaults = defaults
         self.imageServiceOverride = imageService
+        self.realtime = realtime
         self.notificationsEnabled = defaults.object(forKey: "windows.notifications.enabled") as? Bool ?? true
         self.notificationSoundEnabled = defaults.object(forKey: "windows.notifications.soundEnabled") as? Bool ?? true
         self.notificationTarget = DesktopNotificationTarget(rawValue: defaults.string(forKey: "windows.notifications.target") ?? "") ?? .mentionsAndDirectMessages
+        attachRealtimeHandlers()
+    }
+
+    private func attachRealtimeHandlers() {
         realtime.onEvent = { [weak self] in self?.receive($0) }
         realtime.onHTML = { [weak self] in self?.receiveImageHTML($0) }
         realtime.onStateChange = { [weak self] state in
@@ -200,8 +232,9 @@ public final class WindowsChatStore {
         imageService = nil
         client = nil; profile = nil; channels = []; messages = []; selectedChannelID = nil
         drafts = [:]; imagesByChannel = [:]; pendingSends = [:]; readCursors = [:]; readInFlight = []
-        readFailures = [:]
-        revisions = [:]; knownMessageIDs = []; revision = 0; refreshInFlight = false
+        reactionInFlight = []; readFailures = [:]
+        revisions = [:]; loadedRevisions = [:]; knownMessageIDs = []; deferredUpdates = [:]; deferredUpdateOrder = []
+        revision = 0; refreshInFlight = false
         isSigningIn = false; isLoading = false; isSending = false; hasMore = false
         error = nil; connectionLabel = "未接続"
         onChange?()
@@ -328,12 +361,14 @@ public final class WindowsChatStore {
         do {
             let found = try await client.searchMessages(channelID: id, query: query)
             guard request == searchRequestID, session == sessionID, selection == selectionID, isSearchOpen else { return }
-            let eligible = found.filter { $0.channel.id == id && !$0.isDeleted }
-            searchResults = TimelineRules.merge([], with: eligible).map { message in
-                guard (revisions[message.id] ?? 0) > startedRevision else { return message }
-                return messages.first { $0.id == message.id } ?? message
-            }.filter { !$0.isDeleted }
-            knownMessageIDs.formUnion(eligible.map(\.id))
+            let eligible = found.filter { $0.channel.id == id }
+            let rows = TimelineRules.merge([], with: eligible)
+            let reconciled = rows.compactMap { row -> Message? in
+                guard let message = reconciledRow(row, since: startedRevision).message, !message.isDeleted else { return nil }
+                return message
+            }
+            searchResults = reconciled
+            knownMessageIDs.formUnion(eligible.filter { !$0.isDeleted }.map(\.id))
             resolveMissingImages()
         } catch {
             if request == searchRequestID && session == sessionID && selection == selectionID { searchError = error.localizedDescription }
@@ -384,6 +419,142 @@ public final class WindowsChatStore {
             if selectedChannelID == id { merge([message], since: revision) }
         } catch {
             if session == sessionID { self.error = error.localizedDescription }
+        }
+    }
+
+    public func toggleReaction(_ emoji: String, on message: Message) async {
+        await updateReaction(emoji, on: message, alwaysAdd: false)
+    }
+
+    public func addReaction(_ emoji: String, to message: Message) async {
+        await updateReaction(emoji, on: message, alwaysAdd: true)
+    }
+
+    private func updateReaction(_ emoji: String, on message: Message, alwaysAdd: Bool) async {
+        let currentMessage = freshestStoredMessage(for: message.id) ?? message
+        guard ReactionRules.canReact(to: message), ReactionRules.canReact(to: currentMessage),
+              let client, let profile else { return }
+        let key = "\(currentMessage.id)|\(emoji)"
+        guard !reactionInFlight.contains(key) else { return }
+        let action: ReactionRules.Action = alwaysAdd ? .add : ReactionRules.toggleAction(for: emoji, in: currentMessage, profileID: profile.id)
+        if action == .add, ReactionRules.exceedsKindLimit(adding: emoji, to: currentMessage) {
+            error = "リアクションは1つのメッセージにつき20種類までです"
+            onChange?()
+            return
+        }
+        reactionInFlight.insert(key)
+        let session = sessionID, startedMessageRevision = revisions[currentMessage.id] ?? 0
+        defer {
+            if sessionID == session { reactionInFlight.remove(key) }
+        }
+        do {
+            let updated: Message
+            if action == .remove {
+                updated = try await client.removeReaction(messageID: currentMessage.id, emoji: emoji)
+            } else {
+                updated = try await client.addReaction(messageID: currentMessage.id, emoji: emoji)
+            }
+            guard sessionID == session else { return }
+            if (revisions[currentMessage.id] ?? 0) == startedMessageRevision {
+                applyReactionResponse(updated)
+            } else {
+                await reconcileReactionConflict(messageID: currentMessage.id, client: client, session: session)
+            }
+        } catch {
+            guard sessionID == session else { return }
+            self.error = "リアクションを更新できませんでした: \(error.localizedDescription)"
+            onChange?()
+        }
+    }
+
+    private func freshestStoredMessage(for messageID: Int) -> Message? {
+        if let searchMessage = searchResults?.first(where: { $0.id == messageID }) { return searchMessage }
+        return messages.first(where: { $0.id == messageID })
+    }
+
+    private func applyReactionResponse(_ message: Message) {
+        guard channels.contains(where: { $0.id == message.channel.id }) else { return }
+        let timelineIndex = messages.firstIndex(where: { $0.id == message.id })
+        let searchIndex = searchResults?.firstIndex(where: { $0.id == message.id })
+        let deferred = deferredUpdates[message.id]
+        let timelineIsDeleted = timelineIndex.map { messages[$0].isDeleted } == true
+        var searchIsDeleted = false
+        if let index = searchIndex, let results = searchResults {
+            searchIsDeleted = results[index].isDeleted
+        }
+        let hasDeletedCopy = timelineIsDeleted || searchIsDeleted || (deferred?.message.isDeleted == true)
+        let canPatchTimeline = timelineIndex != nil && !timelineIsDeleted
+        let canPatchSearch = searchIndex != nil && !searchIsDeleted
+        let canPatchDeferred = deferred.map { !$0.message.isDeleted } == true
+        let shouldRecordDeferred = deferred == nil && timelineIndex == nil && !hasDeletedCopy
+        guard canPatchTimeline || canPatchSearch || canPatchDeferred || shouldRecordDeferred else { return }
+
+        var preservesRenderedContent = false
+        if let index = timelineIndex, canPatchTimeline {
+            preservesRenderedContent = sameRenderedContent(message, messages[index])
+        } else if let index = searchIndex, canPatchSearch, let results = searchResults {
+            preservesRenderedContent = sameRenderedContent(message, results[index])
+        } else if let deferred, canPatchDeferred {
+            preservesRenderedContent = sameRenderedContent(message, deferred.message)
+        }
+
+        let updateRevision = advanceRevision(for: message.id)
+        if let index = timelineIndex, canPatchTimeline {
+            messages[index] = message
+        }
+        if let index = searchIndex, canPatchSearch, var results = searchResults {
+            if message.isDeleted { results.remove(at: index) } else { results[index] = message }
+            searchResults = results
+        }
+        if canPatchDeferred {
+            deferredUpdates[message.id] = (message: message, revision: updateRevision)
+        } else if shouldRecordDeferred {
+            recordDeferredUpdate(message, revision: updateRevision)
+        }
+        if !preservesRenderedContent {
+            imageFallback.invalidate(messageID: message.id)
+        }
+        resolveMissingImages()
+        onChange?()
+    }
+
+    private func reconcileReactionConflict(messageID: Int, client: any WindowsChatService, session: UUID) async {
+        let hasActiveTimelineCopy = messages.contains(where: { $0.id == messageID && !$0.isDeleted })
+        let hasActiveSearchCopy = searchResults?.contains(where: { $0.id == messageID && !$0.isDeleted }) == true
+        let hasActiveDeferredCopy = deferredUpdates[messageID].map { !$0.message.isDeleted } == true
+        guard sessionID == session, hasActiveTimelineCopy || hasActiveSearchCopy || hasActiveDeferredCopy else { return }
+        do {
+            let requestRevision = revisions[messageID] ?? 0
+            let reactions = try await client.reactions(messageID: messageID)
+            guard sessionID == session, (revisions[messageID] ?? 0) == requestRevision else { return }
+            var patched = false
+            if let index = messages.firstIndex(where: { $0.id == messageID }), !messages[index].isDeleted {
+                messages[index].reactions = reactions
+                patched = true
+            }
+            if var results = searchResults,
+               let index = results.firstIndex(where: { $0.id == messageID }),
+               !results[index].isDeleted {
+                results[index].reactions = reactions
+                searchResults = results
+                patched = true
+            }
+            var patchedDeferred: Message?
+            if let deferred = deferredUpdates[messageID], !deferred.message.isDeleted {
+                var copy = deferred.message
+                copy.reactions = reactions
+                patchedDeferred = copy
+                patched = true
+            }
+            guard patched else { return }
+            let updateRevision = advanceRevision(for: messageID)
+            if let patchedDeferred {
+                deferredUpdates[messageID] = (message: patchedDeferred, revision: updateRevision)
+            }
+            resolveMissingImages()
+            onChange?()
+        } catch {
+            return
         }
     }
 
@@ -466,34 +637,126 @@ public final class WindowsChatStore {
         guard profile != nil else { return }
         if event.name == "message_created" || event.name == "message_updated",
            let message = try? APIJSON.decoder().decode(Message.self, from: event.payload) {
-            guard let index = channels.firstIndex(where: { $0.id == message.channel.id }) else { return }
-            let previouslySeen = !knownMessageIDs.insert(message.id).inserted
-            revision += 1; revisions[message.id] = revision
-            imageFallback.invalidate(messageID: message.id)
-            if message.channel.id == selectedChannelID { messages = TimelineRules.merge(messages, with: [message]) }
-            if let resultIndex = searchResults?.firstIndex(where: { $0.id == message.id }) {
-                if message.isDeleted { searchResults?.remove(at: resultIndex) } else { searchResults?[resultIndex] = message }
+            applyMessageEvent(message, isCreation: event.name == "message_created")
+        } else if ReactionRules.reactionEventNames.contains(event.name) {
+            if let message = ReactionRules.message(fromReactionEventPayload: event.payload) {
+                applyMessageEvent(message, isCreation: false)
             }
-            channels[index].latestMessageID = max(channels[index].latestMessageID ?? 0, message.id)
-            if event.name == "message_created", !previouslySeen, !message.isDeleted, message.profile.id != profile?.id,
-               message.id > max(channels[index].membership?.latestReadMessageID ?? 0, readCursors[message.channel.id] ?? 0) {
-                channels[index].membership?.unreadCount += 1
-                notifyIfNeeded(message, in: channels[index])
-            }
-            resolveMissingImages()
-            onChange?()
         } else if event.name.contains("channel") || event.name.contains("membership") {
             Task { await refresh() }
         }
     }
 
+    private func applyMessageEvent(_ message: Message, isCreation: Bool) {
+        guard let index = channels.firstIndex(where: { $0.id == message.channel.id }) else { return }
+        let previouslySeen = !knownMessageIDs.insert(message.id).inserted
+        let updateRevision = advanceRevision(for: message.id)
+        let wasInTimeline = messages.contains(where: { $0.id == message.id })
+        var shouldInvalidateFallback = true
+        if let existing = messages.first(where: { $0.id == message.id }) {
+            shouldInvalidateFallback = !sameRenderedContent(message, existing)
+        } else if let existing = searchResults?.first(where: { $0.id == message.id }) {
+            shouldInvalidateFallback = !sameRenderedContent(message, existing)
+        }
+        if shouldInvalidateFallback {
+            imageFallback.invalidate(messageID: message.id)
+        }
+        if message.channel.id == selectedChannelID,
+           isCreation || wasInTimeline {
+            messages = TimelineRules.merge(messages, with: [message])
+        }
+        if let resultIndex = searchResults?.firstIndex(where: { $0.id == message.id }) {
+            if message.isDeleted { searchResults?.remove(at: resultIndex) } else { searchResults?[resultIndex] = message }
+        }
+        if isCreation {
+            if message.channel.id == selectedChannelID { removeDeferredUpdate(for: message.id) }
+        } else if !wasInTimeline {
+            recordDeferredUpdate(message, revision: updateRevision)
+        }
+        if isCreation {
+            channels[index].latestMessageID = max(channels[index].latestMessageID ?? 0, message.id)
+        }
+        if isCreation, !previouslySeen, !message.isDeleted, message.profile.id != profile?.id,
+           message.id > max(channels[index].membership?.latestReadMessageID ?? 0, readCursors[message.channel.id] ?? 0) {
+            channels[index].membership?.unreadCount += 1
+            notifyIfNeeded(message, in: channels[index])
+        }
+        resolveMissingImages()
+        onChange?()
+    }
+
+    private enum ResponseMessageSource {
+        case rest
+        case timeline
+        case deferred
+    }
+
     private func merge(_ page: [Message], since startedRevision: Int) {
         // A response which started before an event must not overwrite that newer event.
-        let currentIDs = Set(messages.map(\.id))
-        let safe = page.filter { !currentIDs.contains($0.id) || (revisions[$0.id] ?? 0) <= startedRevision }
+        var safe: [Message] = []
+        var replacedMessageIDs: Set<Int> = []
+        for row in page {
+            let reconciled = reconciledRow(row, since: startedRevision)
+            if case .rest = reconciled.source, let message = reconciled.message,
+               let existing = messages.first(where: { $0.id == row.id }),
+               !sameRenderedContent(message, existing) {
+                replacedMessageIDs.insert(row.id)
+            }
+            if let message = reconciled.message { safe.append(message) }
+        }
         messages = TimelineRules.merge(messages, with: safe)
+        for messageID in replacedMessageIDs.sorted() { advanceRevision(for: messageID) }
+        for row in page {
+            loadedRevisions[row.id] = revision
+            removeDeferredUpdate(for: row.id)
+        }
         knownMessageIDs.formUnion(page.map(\.id))
         resolveMissingImages()
+    }
+
+    private func reconciledRow(_ row: Message, since startedRevision: Int) -> (message: Message?, source: ResponseMessageSource) {
+        if (revisions[row.id] ?? 0) > startedRevision,
+           let current = messages.first(where: { $0.id == row.id }) {
+            return (current, .timeline)
+        }
+        if let deferred = deferredUpdates[row.id], shouldPreferDeferred(deferred, for: row.id) {
+            if deferred.message.isDeleted { return (nil, .deferred) }
+            return (deferred.message, .deferred)
+        }
+        return (row, .rest)
+    }
+
+    private func shouldPreferDeferred(_ deferred: (message: Message, revision: Int), for messageID: Int) -> Bool {
+        guard let loadedRevision = loadedRevisions[messageID] else { return true }
+        return deferred.revision > loadedRevision
+    }
+
+    private func sameRenderedContent(_ a: Message, _ b: Message) -> Bool {
+        var x = b
+        x.reactions = a.reactions
+        x.channel = a.channel
+        return x == a
+    }
+
+    @discardableResult
+    private func advanceRevision(for messageID: Int) -> Int {
+        revision += 1
+        revisions[messageID] = revision
+        return revision
+    }
+
+    private func recordDeferredUpdate(_ message: Message, revision updateRevision: Int) {
+        if deferredUpdates[message.id] == nil { deferredUpdateOrder.append(message.id) }
+        deferredUpdates[message.id] = (message: message, revision: updateRevision)
+        while deferredUpdates.count > Self.maximumDeferredUpdates && !deferredUpdateOrder.isEmpty {
+            let oldest = deferredUpdateOrder.removeFirst()
+            deferredUpdates.removeValue(forKey: oldest)
+        }
+    }
+
+    private func removeDeferredUpdate(for messageID: Int) {
+        guard deferredUpdates.removeValue(forKey: messageID) != nil else { return }
+        deferredUpdateOrder.removeAll { $0 == messageID }
     }
 
     private func notifyIfNeeded(_ message: Message, in channel: Channel) {

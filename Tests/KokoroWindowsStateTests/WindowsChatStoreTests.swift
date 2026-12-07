@@ -15,6 +15,8 @@ private final class FakeService: WindowsChatService {
     var suspendSend = false
     var pendingFetch: CheckedContinuation<[Message], Error>?
     var suspendFetch = false
+    var fetchBefores: [Int?] = []
+    var fetchResult: [Message]?
     var readIDs: [Int] = []
     var sentTexts: [String] = []
     var sentImageSignedIDs: [[String]] = []
@@ -23,11 +25,29 @@ private final class FakeService: WindowsChatService {
     var suspendSearch = false
     var failSearch = false
     var pendingSearches: [CheckedContinuation<[Message], Error>] = []
+    var fetchChannelsCount = 0
+    var messageReactions: [Int: [MessageReaction]] = [:]
+    var addedReactions: [(Int, String)] = []
+    var removedReactions: [(Int, String)] = []
+    var reactionResponse: Message?
+    var failReactions = false
+    var suspendReactions = false
+    var pendingReactions: [CheckedContinuation<Message, Error>] = []
+    var fetchedReactions: [Int: [MessageReaction]] = [:]
+    var reactionFetchCalls: [Int] = []
+    var failReactionFetch = false
+    var suspendReactionFetch = false
+    var pendingReactionFetches: [CheckedContinuation<[MessageReaction], Error>] = []
     func fetchProfile() async throws -> Profile { user }
-    func fetchChannels() async throws -> [Channel] { channels }
+    func fetchChannels() async throws -> [Channel] {
+        fetchChannelsCount += 1
+        return channels
+    }
     func fetchMessages(channelID: String, before: Int?, after: Int?, limit: Int) async throws -> [Message] {
+        fetchBefores.append(before)
         if suspendFetch { return try await withCheckedThrowingContinuation { pendingFetch = $0 } }
-        return [message(id: 1, channel: channelID)]
+        if let result = fetchResult { return result }
+        return [message(id: 1, channel: channelID, reactions: messageReactions[1] ?? [])]
     }
     func fetchUnreadCount(channelID: String, after: Int, excludingProfileID: String) async throws -> Int { 0 }
     func sendMessage(channelID: String, text: String, imageSignedIDs: [String], idempotentKey: String) async throws -> Message {
@@ -37,6 +57,25 @@ private final class FakeService: WindowsChatService {
         if failSend { throw APIError.invalidResponse }
         if suspendSend { return try await withCheckedThrowingContinuation { pendingSend = $0 } }
         return message(id: 2, channel: channelID, text: text)
+    }
+    func addReaction(messageID: Int, emoji: String) async throws -> Message {
+        addedReactions.append((messageID, emoji))
+        return try await performReaction(messageID: messageID)
+    }
+    func removeReaction(messageID: Int, emoji: String) async throws -> Message {
+        removedReactions.append((messageID, emoji))
+        return try await performReaction(messageID: messageID)
+    }
+    func reactions(messageID: Int) async throws -> [MessageReaction] {
+        reactionFetchCalls.append(messageID)
+        if failReactionFetch { throw APIError.invalidResponse }
+        if suspendReactionFetch { return try await withCheckedThrowingContinuation { pendingReactionFetches.append($0) } }
+        return fetchedReactions[messageID] ?? messageReactions[messageID] ?? []
+    }
+    private func performReaction(messageID: Int) async throws -> Message {
+        if failReactions { throw APIError.invalidResponse }
+        if suspendReactions { return try await withCheckedThrowingContinuation { pendingReactions.append($0) } }
+        return reactionResponse ?? message(id: messageID)
     }
     func markRead(membershipID: String, messageID: Int) async throws -> Membership {
         readIDs.append(messageID)
@@ -48,8 +87,8 @@ private final class FakeService: WindowsChatService {
         if suspendSearch { return try await withCheckedThrowingContinuation { pendingSearches.append($0) } }
         return searchResults
     }
-    func message(id: Int, channel: String = "CHAN01", text: String = "hello") -> Message {
-        Message(id: id, rawContent: text, channel: channels.first { $0.id == channel }!, profile: user)
+    func message(id: Int, channel: String = "CHAN01", text: String = "hello", reactions: [MessageReaction] = [], status: String = "active") -> Message {
+        Message(id: id, status: status, rawContent: text, channel: channels.first { $0.id == channel }!, profile: user, reactions: reactions)
     }
 }
 
@@ -75,6 +114,22 @@ private actor FakeImageService: WindowsImageService {
     }
     static func result(for fileName: String) -> ImageUpload {
         ImageUpload(signedID: "signed-" + fileName, contentType: "image/png", animated: false)
+    }
+}
+
+@MainActor
+private final class FakeRealtimeClient: WindowsRealtimeClient {
+    var onEvent: ((RealtimeEvent) -> Void)?
+    var onHTML: ((String) -> Void)?
+    var onStateChange: ((RealtimeConnectionState) -> Void)?
+    var resumeCalls: [(channelID: String, afterID: Int)] = []
+
+    func connect(baseURL: URL, accessToken: String, channelIDs: [String]) {}
+    func disconnect() {}
+    func updateSubscriptions(channelIDs: [String]) {}
+
+    func resumeMessages(channelID: String, afterID: Int) async throws {
+        resumeCalls.append((channelID: channelID, afterID: afterID))
     }
 }
 
@@ -113,6 +168,11 @@ final class WindowsChatStoreTests: XCTestCase {
     private func event(_ message: Message, name: String = "message_created") throws -> RealtimeEvent {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         return RealtimeEvent(name: name, payload: try encoder.encode(message))
+    }
+
+    private func reactionEvent(_ message: Message, name: String = "reaction_added") throws -> RealtimeEvent {
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        return RealtimeEvent(name: name, payload: try encoder.encode(["message": message]))
     }
 
     @MainActor
@@ -244,6 +304,680 @@ final class WindowsChatStoreTests: XCTestCase {
         await loading.value
         XCTAssertEqual(store.messages.first?.rawContent, "updated over websocket")
         XCTAssertEqual(store.messages.count, 1)
+    }
+
+    @MainActor
+    func testToggleReactionAddsAndAppliesReturnedMessage() async {
+        let service = FakeService(), store = await connected(service)
+        var changeCount = 0
+        store.onChange = { changeCount += 1 }
+        var updated = service.message(id: 1)
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.reactionResponse = updated
+        await store.toggleReaction("👍", on: store.messages[0])
+        XCTAssertEqual(service.addedReactions.count, 1)
+        XCTAssertEqual(service.addedReactions.first?.0, 1)
+        XCTAssertEqual(service.addedReactions.first?.1, "👍")
+        XCTAssertTrue(service.removedReactions.isEmpty)
+        XCTAssertEqual(store.messages.first?.reactions, updated.reactions)
+        XCTAssertGreaterThan(changeCount, 0)
+    }
+
+    @MainActor
+    func testToggleReactionRemovesWhenCurrentProfileAlreadyReacted() async {
+        let service = FakeService()
+        service.messageReactions[1] = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        let store = await connected(service)
+        service.reactionResponse = service.message(id: 1)
+        await store.toggleReaction("👍", on: store.messages[0])
+        XCTAssertEqual(service.removedReactions.count, 1)
+        XCTAssertEqual(service.removedReactions.first?.0, 1)
+        XCTAssertEqual(service.removedReactions.first?.1, "👍")
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertTrue(store.messages.first?.reactions.isEmpty == true)
+    }
+
+    @MainActor
+    func testToggleReactionUsesFreshestStoredMessage() async throws {
+        let service = FakeService(), store = await connected(service)
+        let stale = store.messages[0]
+        let current = service.message(id: 1, reactions: [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])])
+        store.receive(try event(current, name: "message_updated"))
+        service.reactionResponse = service.message(id: 1)
+        await store.toggleReaction("👍", on: stale)
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertEqual(service.removedReactions.count, 1)
+    }
+
+    @MainActor
+    func testToggleReactionUsesSearchResultWhenMessageIsNotInTimeline() async {
+        let service = FakeService(), store = await connected(service)
+        service.searchResults = [service.message(id: 50, reactions: [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])])]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        service.reactionResponse = service.message(id: 50)
+        await store.toggleReaction("👍", on: store.searchResults![0])
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertEqual(service.removedReactions.count, 1)
+    }
+
+    @MainActor
+    func testToggleReactionIgnoresDuplicateWhileInFlight() async {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let message = store.messages[0]
+        let first = Task { await store.toggleReaction("👍", on: message) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        let second = Task { await store.toggleReaction("👍", on: message) }
+        await second.value
+        XCTAssertEqual(service.addedReactions.count, 1)
+        var updated = service.message(id: 1)
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: updated)
+        await first.value
+        XCTAssertEqual(service.addedReactions.count, 1)
+        XCTAssertEqual(store.messages.first?.reactions, updated.reactions)
+        service.suspendReactions = false
+        service.reactionResponse = service.message(id: 1)
+        await store.toggleReaction("👍", on: store.messages[0])
+        XCTAssertEqual(service.removedReactions.count, 1)
+    }
+
+    @MainActor
+    func testReactionKindLimitBlocksNewEmoji() async {
+        let service = FakeService()
+        let emojis = ["👍", "👎", "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🙂",
+                      "😉", "😊", "😍", "😘", "😜", "🤪", "😎", "🤔", "😴", "🥳"]
+        XCTAssertEqual(emojis.count, ReactionRules.maximumKinds)
+        service.messageReactions[1] = emojis.map { MessageReaction(emoji: $0, count: 1, profileIDs: []) }
+        let store = await connected(service)
+        await store.addReaction("❤️", to: store.messages[0])
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertTrue(service.removedReactions.isEmpty)
+        XCTAssertEqual(store.error, "リアクションは1つのメッセージにつき20種類までです")
+    }
+
+    @MainActor
+    func testAddReactionAlwaysPutsExistingEmojiEvenAtKindLimit() async {
+        let service = FakeService()
+        let emojis = ["👍", "👎", "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🙂",
+                      "😉", "😊", "😍", "😘", "😜", "🤪", "😎", "🤔", "😴", "🥳"]
+        XCTAssertEqual(emojis.count, ReactionRules.maximumKinds)
+        let reactions = emojis.map { MessageReaction(emoji: $0, count: 1, profileIDs: $0 == "👍" ? ["USER01"] : [String]()) }
+        service.messageReactions[1] = reactions
+        let store = await connected(service)
+        service.reactionResponse = service.message(id: 1, reactions: reactions)
+        await store.addReaction("👍", to: store.messages[0])
+        XCTAssertEqual(service.addedReactions.count, 1)
+        XCTAssertEqual(service.addedReactions.first?.1, "👍")
+        XCTAssertTrue(service.removedReactions.isEmpty)
+        XCTAssertNil(store.error)
+    }
+
+    @MainActor
+    func testReactionServiceErrorIsShownAndLeavesMessagesUnchanged() async {
+        let service = FakeService(), store = await connected(service)
+        let before = store.messages
+        service.failReactions = true
+        await store.toggleReaction("👍", on: store.messages[0])
+        XCTAssertEqual(store.messages, before)
+        XCTAssertTrue(store.error?.hasPrefix("リアクションを更新できませんでした: ") == true)
+    }
+
+    @MainActor
+    func testDeletedMessageReactionIsIgnored() async throws {
+        let service = FakeService(), store = await connected(service)
+        let deleted = service.message(id: 1, status: "deleted")
+        store.receive(try event(deleted, name: "message_updated"))
+        await store.toggleReaction("👍", on: deleted)
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertTrue(service.removedReactions.isEmpty)
+    }
+
+    @MainActor
+    func testReactionResponseDoesNotRestoreMessageDeletedWhileRequestIsSuspended() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let message = store.messages[0]
+        let toggling = Task { await store.toggleReaction("👍", on: message) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        store.receive(try event(service.message(id: 1, status: "deleted"), name: "message_updated"))
+        XCTAssertTrue(store.messages.first?.isDeleted == true)
+        var response = service.message(id: 1)
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertTrue(store.messages.first?.isDeleted == true)
+        XCTAssertTrue(store.messages.first?.reactions.isEmpty == true)
+        XCTAssertTrue(service.reactionFetchCalls.isEmpty)
+    }
+
+    @MainActor
+    func testReactionResponseDoesNotRestoreMessageDeletedByRacingHistoryPage() async throws {
+        let service = FakeService()
+        service.fetchResult = (101...150).map { service.message(id: $0) }
+        let store = await connected(service)
+        service.searchResults = [service.message(id: 42)]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        service.suspendReactions = true
+        let toggling = Task { await store.toggleReaction("👍", on: store.searchResults![0]) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        store.closeSearch()
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages(older: true) }
+        await waitUntil { service.pendingFetch != nil }
+        service.pendingFetch?.resume(returning: [service.message(id: 42, status: "deleted")])
+        await loading.value
+        XCTAssertTrue(store.messages.first { $0.id == 42 }?.isDeleted == true)
+        var response = service.message(id: 42)
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        let row = store.messages.first { $0.id == 42 }
+        XCTAssertTrue(row?.isDeleted == true)
+        XCTAssertTrue(row?.reactions.isEmpty == true)
+        XCTAssertTrue(service.reactionFetchCalls.isEmpty)
+    }
+
+    @MainActor
+    func testReactionConflictRefetchesAndPatchesOnlyReactions() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let message = store.messages[0]
+        let toggling = Task { await store.toggleReaction("👍", on: message) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        var realtime = service.message(id: 1, text: "realtime edit")
+        realtime.reactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try event(realtime, name: "message_updated"))
+        let fetched = [MessageReaction(emoji: "👍", count: 2, profileIDs: ["OTHER", "USER01"])]
+        service.fetchedReactions[1] = fetched
+        var response = service.message(id: 1, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [1])
+        XCTAssertEqual(store.messages.first?.rawContent, "realtime edit")
+        XCTAssertEqual(store.messages.first?.reactions, fetched)
+    }
+
+    @MainActor
+    func testHistoryReplacementTriggersReactionConflictRecovery() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let toggling = Task { await store.toggleReaction("👍", on: store.messages[0]) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        service.fetchResult = [service.message(id: 1, text: "history edit")]
+        await store.loadMessages()
+        XCTAssertEqual(store.messages.first?.rawContent, "history edit")
+        let recovered = [MessageReaction(emoji: "👍", count: 2, profileIDs: ["OTHER", "USER01"])]
+        service.fetchedReactions[1] = recovered
+        var response = service.message(id: 1, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [1])
+        XCTAssertEqual(store.messages.first?.rawContent, "history edit")
+        XCTAssertEqual(store.messages.first?.reactions, recovered)
+    }
+
+    @MainActor
+    func testReactionConflictFetchFailureIsSilentAndKeepsNewestMessage() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let message = store.messages[0]
+        let toggling = Task { await store.toggleReaction("👍", on: message) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        var realtime = service.message(id: 1, text: "realtime edit")
+        realtime.reactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try event(realtime, name: "message_updated"))
+        let expected = store.messages
+        service.failReactionFetch = true
+        var response = service.message(id: 1, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [1])
+        XCTAssertEqual(store.messages, expected)
+        XCTAssertNil(store.error)
+    }
+
+    @MainActor
+    func testReactionConflictFetchIsDiscardedWhenRealtimeUpdateArrivesDuringFetch() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let message = store.messages[0]
+        let toggling = Task { await store.toggleReaction("👍", on: message) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        var realtime = service.message(id: 1, text: "realtime edit")
+        realtime.reactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try event(realtime, name: "message_updated"))
+        service.suspendReactionFetch = true
+        var response = service.message(id: 1, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await waitUntil { service.pendingReactionFetches.count == 1 }
+        let newerReactions = [MessageReaction(emoji: "🎉", count: 2, profileIDs: ["OTHER", "USER01"])]
+        var newerRealtime = service.message(id: 1, text: "newer realtime reactions")
+        newerRealtime.reactions = newerReactions
+        store.receive(try reactionEvent(newerRealtime))
+        let staleReactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactionFetches[0].resume(returning: staleReactions)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [1])
+        XCTAssertEqual(store.messages.first?.rawContent, "newer realtime reactions")
+        XCTAssertEqual(store.messages.first?.reactions, newerReactions)
+    }
+
+    @MainActor
+    func testToggleReactionUsesDisplayedSearchResult() async {
+        let service = FakeService(), store = await connected(service)
+        service.searchResults = [service.message(id: 1, reactions: [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])])]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        service.reactionResponse = service.message(id: 1)
+        await store.toggleReaction("👍", on: store.searchResults![0])
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertEqual(service.removedReactions.count, 1)
+        XCTAssertEqual(service.removedReactions.first?.0, 1)
+        XCTAssertEqual(service.removedReactions.first?.1, "👍")
+        XCTAssertTrue(service.reactionFetchCalls.isEmpty)
+    }
+
+    @MainActor
+    func testToggleReactionPrefersSearchResultOverOlderTimelineCopy() async throws {
+        let service = FakeService(), store = await connected(service)
+        let current = service.message(id: 1, text: "realtime edit")
+        store.receive(try event(current, name: "message_updated"))
+        service.searchResults = [service.message(id: 1, reactions: [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])])]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        service.reactionResponse = service.message(id: 1, text: "realtime edit")
+        await store.toggleReaction("👍", on: store.messages[0])
+        XCTAssertTrue(service.addedReactions.isEmpty)
+        XCTAssertEqual(service.removedReactions.count, 1)
+        XCTAssertEqual(service.removedReactions.first?.0, 1)
+        XCTAssertEqual(service.removedReactions.first?.1, "👍")
+        XCTAssertTrue(service.reactionFetchCalls.isEmpty)
+    }
+
+    @MainActor
+    func testReactionToOlderSearchResultDoesNotInsertItOrMoveHistoryCursor() async {
+        let service = FakeService()
+        service.fetchResult = (101...150).map { service.message(id: $0) }
+        let store = await connected(service)
+        XCTAssertEqual(store.messages.map(\.id), Array(101...150))
+        service.searchResults = [service.message(id: 42)]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        let reaction = MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])
+        var response = service.message(id: 42)
+        response.reactions = [reaction]
+        service.reactionResponse = response
+        await store.toggleReaction("👍", on: store.searchResults![0])
+        XCTAssertEqual(service.addedReactions.count, 1)
+        XCTAssertEqual(store.messages.map(\.id), Array(101...150))
+        XCTAssertEqual(store.searchResults?.first(where: { $0.id == 42 })?.reactions, [reaction])
+        service.fetchResult = []
+        await store.loadMessages(older: true)
+        XCTAssertEqual(service.fetchBefores.count, 2)
+        XCTAssertNil(service.fetchBefores[0])
+        XCTAssertEqual(service.fetchBefores[1], 101)
+    }
+
+    @MainActor
+    func testRealtimeMessageUpdateDoesNotInsertUnloadedMessageButCreationDoes() async throws {
+        let service = FakeService(), store = await connected(service)
+        store.receive(try event(service.message(id: 2, text: "updated offline"), name: "message_updated"))
+        XCTAssertEqual(store.messages.map(\.id), [1])
+        store.receive(try event(service.message(id: 3, text: "created"), name: "message_created"))
+        XCTAssertEqual(store.messages.map(\.id), [1, 3])
+    }
+
+    @MainActor
+    func testRealtimeReactionEventUpdatesMessagesAndSearchResults() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.searchResults = [service.message(id: 1)]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        XCTAssertEqual(store.searchResults?.map(\.id), [1])
+        var updated = service.message(id: 1, text: "reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        store.receive(try reactionEvent(updated))
+        XCTAssertEqual(store.messages.first(where: { $0.id == 1 })?.reactions, updated.reactions)
+        XCTAssertEqual(store.searchResults?.first(where: { $0.id == 1 })?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testRealtimeReactionRemovedEventUpdatesMessageReactions() async throws {
+        let service = FakeService()
+        service.messageReactions[1] = [MessageReaction(emoji: "😍", count: 2, profileIDs: ["USER01", "OTHER"])]
+        let store = await connected(service)
+        XCTAssertEqual(store.messages.first(where: { $0.id == 1 })?.reactions,
+                       [MessageReaction(emoji: "😍", count: 2, profileIDs: ["USER01", "OTHER"])])
+        var changeCount = 0
+        store.onChange = { changeCount += 1 }
+        service.fetchChannelsCount = 0
+        var updated = service.message(id: 1)
+        updated.reactions = [MessageReaction(emoji: "😍", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try reactionEvent(updated, name: "reaction_removed"))
+        XCTAssertEqual(store.messages.first(where: { $0.id == 1 })?.reactions, updated.reactions)
+        XCTAssertGreaterThan(changeCount, 0)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(service.fetchChannelsCount, 0)
+    }
+
+    @MainActor
+    func testReactionEventWithoutMessageIsIgnored() async {
+        let service = FakeService(), store = await connected(service)
+        service.fetchChannelsCount = 0
+        let before = store.messages
+        store.receive(RealtimeEvent(name: "reaction_added", payload: Data("{}".utf8)))
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(service.fetchChannelsCount, 0)
+        XCTAssertEqual(store.messages, before)
+    }
+
+    @MainActor
+    func testReactionResponseWinsOverStaleRESTPage() async {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        while service.pendingFetch == nil { await Task.yield() }
+        var updated = service.message(id: 1, text: "reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.reactionResponse = updated
+        await store.toggleReaction("👍", on: store.messages[0])
+        service.pendingFetch?.resume(returning: [service.message(id: 1, text: "stale HTTP")])
+        await loading.value
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(store.messages.first?.rawContent, "reaction update")
+        XCTAssertEqual(store.messages.first?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testRealtimeReactionEventWinsOverStaleRESTPage() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        while service.pendingFetch == nil { await Task.yield() }
+        var updated = service.message(id: 1, text: "realtime reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        store.receive(try reactionEvent(updated))
+        service.pendingFetch?.resume(returning: [service.message(id: 1, text: "stale HTTP")])
+        await loading.value
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(store.messages.first?.rawContent, "realtime reaction update")
+        XCTAssertEqual(store.messages.first?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testRealtimeUpdateForUnloadedMessageWinsOverRacingHistoryPageWithoutInserting() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        await waitUntil { service.pendingFetch != nil }
+        var updated = service.message(id: 10, text: "realtime reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        store.receive(try reactionEvent(updated))
+        XCTAssertEqual(store.messages.map(\.id), [1])
+        service.pendingFetch?.resume(returning: [service.message(id: 10, text: "stale REST")])
+        await loading.value
+        let merged = store.messages.first { $0.id == 10 }
+        XCTAssertEqual(merged?.rawContent, "realtime reaction update")
+        XCTAssertEqual(merged?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testDeletedRealtimeUpdateForUnloadedMessageDropsRacingHistoryRowWithoutInserting() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        await waitUntil { service.pendingFetch != nil }
+        store.receive(try event(service.message(id: 10, status: "deleted"), name: "message_updated"))
+        XCTAssertEqual(store.messages.map(\.id), [1])
+        service.pendingFetch?.resume(returning: [service.message(id: 10, text: "stale REST")])
+        await loading.value
+        XCTAssertNil(store.messages.first { $0.id == 10 })
+        XCTAssertEqual(store.messages.map(\.id), [1])
+    }
+
+    @MainActor
+    func testDeferredDeletionBeforeHistoryRequestDropsReturnedRow() async throws {
+        let service = FakeService()
+        service.fetchResult = [service.message(id: 101)]
+        let store = await connected(service)
+        XCTAssertEqual(store.messages.map(\.id), [101])
+        store.receive(try event(service.message(id: 10, status: "deleted"), name: "message_updated"))
+        XCTAssertEqual(store.messages.map(\.id), [101])
+        service.fetchResult = [service.message(id: 10, text: "stale REST")]
+        await store.loadMessages(older: true)
+        XCTAssertNil(store.messages.first { $0.id == 10 })
+        XCTAssertEqual(store.messages.map(\.id), [101])
+    }
+
+    @MainActor
+    func testRealtimeReactionUpdateForSearchOnlyMessageWinsOverRacingSearchResponse() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendSearch = true
+        store.openSearch()
+        store.searchQuery = "hello"
+        let search = Task { await store.searchSelectedChannel() }
+        await waitUntil { service.pendingSearches.count == 1 }
+        var updated = service.message(id: 50, text: "realtime reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        store.receive(try reactionEvent(updated))
+        XCTAssertEqual(store.searchResults, [])
+        service.pendingSearches[0].resume(returning: [service.message(id: 50, text: "stale search result")])
+        await search.value
+        let result = store.searchResults?.first { $0.id == 50 }
+        XCTAssertEqual(result?.rawContent, "realtime reaction update")
+        XCTAssertEqual(result?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testSearchDoesNotConsumeDeferredUpdateNeededByPendingHistoryPage() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        await waitUntil { service.pendingFetch != nil }
+        service.suspendSearch = true
+        store.openSearch()
+        store.searchQuery = "hello"
+        let search = Task { await store.searchSelectedChannel() }
+        await waitUntil { service.pendingSearches.count == 1 }
+        var updated = service.message(id: 10, text: "realtime reaction update")
+        updated.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        store.receive(try reactionEvent(updated))
+        service.pendingSearches[0].resume(returning: [service.message(id: 10, text: "stale search result")])
+        await search.value
+        let result = store.searchResults?.first { $0.id == 10 }
+        XCTAssertEqual(result?.rawContent, "realtime reaction update")
+        XCTAssertEqual(result?.reactions, updated.reactions)
+        store.closeSearch()
+        service.pendingFetch?.resume(returning: [service.message(id: 10, text: "stale history row")])
+        await loading.value
+        let merged = store.messages.first { $0.id == 10 }
+        XCTAssertEqual(merged?.rawContent, "realtime reaction update")
+        XCTAssertEqual(merged?.reactions, updated.reactions)
+    }
+
+    @MainActor
+    func testReactionConflictRecoveryPatchesDeferredCopyForPendingHistoryPage() async throws {
+        let service = FakeService(), store = await connected(service)
+        var first = service.message(id: 10, text: "first realtime edit")
+        first.reactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try event(first, name: "message_updated"))
+        service.suspendReactions = true
+        let toggling = Task { await store.toggleReaction("👍", on: service.message(id: 10)) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        var newer = service.message(id: 10, text: "newer realtime edit")
+        newer.reactions = first.reactions
+        store.receive(try event(newer, name: "message_updated"))
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        await waitUntil { service.pendingFetch != nil }
+        let fetched = [MessageReaction(emoji: "👍", count: 2, profileIDs: ["OTHER", "USER01"])]
+        service.fetchedReactions[10] = fetched
+        var response = service.message(id: 10, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [10])
+        XCTAssertFalse(store.messages.contains { $0.id == 10 })
+        service.pendingFetch?.resume(returning: [service.message(id: 10, text: "stale REST")])
+        await loading.value
+        let merged = store.messages.first { $0.id == 10 }
+        XCTAssertEqual(merged?.rawContent, "newer realtime edit")
+        XCTAssertEqual(merged?.reactions, fetched)
+    }
+
+    @MainActor
+    func testDeferredUpdatesAreCappedAtTwoHundredEntries() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendFetch = true
+        let loading = Task { await store.loadMessages() }
+        await waitUntil { service.pendingFetch != nil }
+        for id in 100...300 {
+            store.receive(try event(service.message(id: id, text: "updated \(id)"), name: "message_updated"))
+        }
+        XCTAssertEqual(store.messages.map(\.id), [1])
+        let staleRows = (100...300).map { service.message(id: $0, text: "stale \($0)") }
+        service.pendingFetch?.resume(returning: staleRows)
+        await loading.value
+        XCTAssertEqual(store.messages.first { $0.id == 100 }?.rawContent, "stale 100")
+        XCTAssertEqual(store.messages.first { $0.id == 101 }?.rawContent, "updated 101")
+        XCTAssertEqual(store.messages.first { $0.id == 300 }?.rawContent, "updated 300")
+    }
+
+    @MainActor
+    func testReactionConflictPatchesTimelineAndSearchCopiesIndependently() async throws {
+        let service = FakeService(), store = await connected(service)
+        service.suspendReactions = true
+        let toggling = Task { await store.toggleReaction("👍", on: store.messages[0]) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        var realtime = service.message(id: 1, text: "timeline realtime edit")
+        realtime.reactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        store.receive(try event(realtime, name: "message_updated"))
+        service.searchResults = [service.message(id: 1, text: "search copy")]
+        store.openSearch()
+        store.searchQuery = "hello"
+        await store.searchSelectedChannel()
+        XCTAssertEqual(store.messages.first?.rawContent, "timeline realtime edit")
+        XCTAssertEqual(store.searchResults?.first?.rawContent, "search copy")
+        let fetched = [MessageReaction(emoji: "👍", count: 2, profileIDs: ["OTHER", "USER01"])]
+        service.fetchedReactions[1] = fetched
+        var response = service.message(id: 1, text: "stale reaction response")
+        response.reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: response)
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [1])
+        XCTAssertEqual(store.messages.first?.rawContent, "timeline realtime edit")
+        XCTAssertEqual(store.searchResults?.first?.rawContent, "search copy")
+        XCTAssertEqual(store.messages.first?.reactions, fetched)
+        XCTAssertEqual(store.searchResults?.first?.reactions, fetched)
+    }
+
+    @MainActor
+    func testReactionConflictRecoveryKeepsResolvedImageFallback() async throws {
+        let service = FakeService()
+        let realtime = FakeRealtimeClient()
+        let publishedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        func imageMessage(reactions: [MessageReaction] = []) -> Message {
+            var message = service.message(id: 2, reactions: reactions)
+            message.idempotentKey = "stable-image-message"
+            message.publishedAt = publishedAt
+            message.embedContents = [EmbedContent(position: 0, data: EmbedData(type: "UploadedImage"))]
+            return message
+        }
+        service.fetchResult = [imageMessage()]
+        let store = WindowsChatStore(usesRealtime: true, defaults: isolatedDefaults(), imageService: FakeImageService(),
+                                     realtime: realtime, makeClient: { _, _ in service })
+        let signedIn = await store.signIn(server: "http://localhost:8765", token: "test-token")
+        XCTAssertTrue(signedIn)
+        await waitUntil { await realtime.resumeCalls.count == 1 }
+        let html = """
+        <turbo-stream action="append" target="messages"><template>
+        <div class="talk not-continued" id="message_2" data-channel-hashid="CHAN01">
+          <div class="message"><div><div id="message_2_content">
+            <div class="filtered-text">hello</div>
+            <div class="embed-contents"><div class="embed-uploaded-images">
+              <a class="embed-uploaded-image-link" href="/full.png"><img class="embed-uploaded-image" src="/thumb.png"/></a>
+            </div></div>
+          </div></div></div>
+        </div>
+        </template></turbo-stream>
+        """
+        realtime.onHTML?(html)
+        XCTAssertEqual(store.displayedMessages.first?.embedContents.first?.data?.thumbnailURL?.absoluteString,
+                       "http://localhost:8765/thumb.png")
+        service.suspendReactions = true
+        let toggling = Task { await store.toggleReaction("👍", on: store.messages[0]) }
+        await waitUntil { service.pendingReactions.count == 1 }
+        let realtimeReactions = [MessageReaction(emoji: "👀", count: 1, profileIDs: ["OTHER"])]
+        realtime.onEvent?(try reactionEvent(imageMessage(reactions: realtimeReactions)))
+        let fetched = [MessageReaction(emoji: "👍", count: 2, profileIDs: ["OTHER", "USER01"])]
+        service.fetchedReactions[2] = fetched
+        let responseReactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        service.pendingReactions[0].resume(returning: imageMessage(reactions: responseReactions))
+        await toggling.value
+        XCTAssertEqual(service.reactionFetchCalls, [2])
+        XCTAssertEqual(store.messages.first?.reactions, fetched)
+        XCTAssertEqual(store.displayedMessages.first?.embedContents.first?.data?.thumbnailURL?.absoluteString,
+                       "http://localhost:8765/thumb.png")
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(realtime.resumeCalls.count, 1)
+    }
+
+    @MainActor
+    func testReactionEventChannelMetadataKeepsResolvedImageFallback() async throws {
+        let service = FakeService()
+        let realtime = FakeRealtimeClient()
+        let publishedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        func imageMessage(reactions: [MessageReaction] = []) -> Message {
+            var message = service.message(id: 2, reactions: reactions)
+            message.idempotentKey = "stable-image-message"
+            message.publishedAt = publishedAt
+            message.embedContents = [EmbedContent(position: 0, data: EmbedData(type: "UploadedImage"))]
+            return message
+        }
+        service.fetchResult = [imageMessage()]
+        let store = WindowsChatStore(usesRealtime: true, defaults: isolatedDefaults(), imageService: FakeImageService(),
+                                     realtime: realtime, makeClient: { _, _ in service })
+        let signedIn = await store.signIn(server: "http://localhost:8765", token: "test-token")
+        XCTAssertTrue(signedIn)
+        await waitUntil { await realtime.resumeCalls.count == 1 }
+        let html = """
+        <turbo-stream action="append" target="messages"><template>
+        <div class="talk not-continued" id="message_2" data-channel-hashid="CHAN01">
+          <div class="message"><div><div id="message_2_content">
+            <div class="filtered-text">hello</div>
+            <div class="embed-contents"><div class="embed-uploaded-images">
+              <a class="embed-uploaded-image-link" href="/full.png"><img class="embed-uploaded-image" src="/thumb.png"/></a>
+            </div></div>
+          </div></div></div>
+        </div>
+        </template></turbo-stream>
+        """
+        realtime.onHTML?(html)
+        XCTAssertEqual(store.displayedMessages.first?.embedContents.first?.data?.thumbnailURL?.absoluteString,
+                       "http://localhost:8765/thumb.png")
+        let reactions = [MessageReaction(emoji: "👍", count: 1, profileIDs: ["USER01"])]
+        var updated = imageMessage(reactions: reactions)
+        updated.channel.latestMessageID = 99
+        updated.channel.messagesCount = 42
+        realtime.onEvent?(try reactionEvent(updated))
+        XCTAssertEqual(store.messages.first?.reactions, reactions)
+        XCTAssertEqual(store.displayedMessages.first?.embedContents.first?.data?.thumbnailURL?.absoluteString,
+                       "http://localhost:8765/thumb.png")
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(realtime.resumeCalls.count, 1)
     }
 
     @MainActor

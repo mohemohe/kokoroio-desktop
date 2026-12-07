@@ -1,4 +1,5 @@
 import Foundation
+import KokoroCore
 
 /// The exact emoji-data snapshot shipped by the macOS swift-emoji 0.1.1 dependency.
 /// This local decoder avoids that package's Darwin-only NSRegularExpression initializer.
@@ -23,6 +24,15 @@ enum WindowsEmojiCatalog {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return ((try? decoder.decode([Entry].self, from: data)) ?? []).sorted { $0.sortOrder < $1.sortOrder }
     }()
+
+    static let pickerItems: [EmojiPickerItem] = all.map { entry in
+        var shortNames: [String] = []
+        for shortName in [entry.shortName] + entry.shortNames where !shortNames.contains(shortName) {
+            shortNames.append(shortName)
+        }
+        return EmojiPickerItem(character: entry.character, name: entry.name,
+                               shortNames: shortNames, category: entry.category, sortOrder: entry.sortOrder)
+    }
 
     private static let aliases: [String: Entry] = {
         var result: [String: Entry] = [:]

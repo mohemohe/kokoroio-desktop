@@ -12,7 +12,10 @@ final class TimelineMessageView {
     private let body = StackPanel()
     private let media = StackPanel()
     private let theme = WindowsTimelineTheme()
-    private let message: Message
+    private var message: Message
+    private let currentProfileID: String?
+    private let onToggleReaction: (String, Message) -> Void
+    private let onAddReaction: (String, Message) -> Void
     private let onLayoutChange: (() -> Void)?
     private var retainedElements: [FrameworkElement] = []
     private var bitmaps: [BitmapImage] = []
@@ -24,6 +27,10 @@ final class TimelineMessageView {
     private var markdown: TimelineMarkdownView?
     private var menu: MenuFlyout?
     private var copyItem: MenuFlyoutItem?
+    private var reactionMenuItem: MenuFlyoutItem?
+    private var reactionsView: TimelineReactionsView?
+    private var reactionsViewAttached = false
+    private var hoverAddReactionButton: Button?
 
     let isGrouped: Bool
 
@@ -36,10 +43,16 @@ final class TimelineMessageView {
         guard !disposed else { return }
         theme.apply(value)
         markdown?.applyTheme(value)
+        reactionsView?.applyTheme(value)
     }
 
-    init(message: Message, isGrouped: Bool = false, onLayoutChange: (() -> Void)? = nil) {
+    init(message: Message, isGrouped: Bool = false, currentProfileID: String?,
+         onToggleReaction: @escaping (String, Message) -> Void, onAddReaction: @escaping (String, Message) -> Void,
+         onLayoutChange: (() -> Void)? = nil) {
         self.message = message
+        self.currentProfileID = currentProfileID
+        self.onToggleReaction = onToggleReaction
+        self.onAddReaction = onAddReaction
         self.isGrouped = isGrouped
         self.onLayoutChange = onLayoutChange
         let avatarColumn = ColumnDefinition()
@@ -95,24 +108,39 @@ final class TimelineMessageView {
             self.isHovered = true
             self.root.background = WindowsTimelineTheme.primary(self.theme.current, alpha: 6)
             if self.isGrouped { timestamp?.opacity = 0.5 }
+            self.updateHoverAddReactionEligibility()
         })
         events.append(root.pointerExited.addHandler { [weak self, weak timestamp] _, _ in
             guard let self else { return }
             self.isHovered = false
             self.root.background = WindowsTimelineTheme.primary(self.theme.current, alpha: 0)
             if self.isGrouped { timestamp?.opacity = 0 }
+            self.updateHoverAddReactionEligibility()
         })
         let context = MenuFlyout()
         let copy = MenuFlyoutItem()
         copy.text = "メッセージをコピー"
         copy.isEnabled = !message.isDeleted
-        events.append(copy.click.addHandler { _, _ in
-            guard !message.isDeleted else { return }
+        events.append(copy.click.addHandler { [weak self] _, _ in
+            guard let self, !self.message.isDeleted else { return }
             let data = DataPackage()
-            try? data.setText(message.text)
+            try? data.setText(self.message.text)
             try? Clipboard.setContent(data)
         })
         context.items.append(copy)
+        if ReactionRules.canReact(to: message) {
+            let addReaction = MenuFlyoutItem()
+            addReaction.text = "リアクションを追加…"
+            events.append(addReaction.click.addHandler { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard let self, !self.disposed else { return }
+                    self.showReactionPicker(anchoredTo: self.root)
+                }
+            })
+            context.items.append(addReaction)
+            reactionMenuItem = addReaction
+        }
         root.contextFlyout = context
         menu = context
         copyItem = copy
@@ -133,6 +161,19 @@ final class TimelineMessageView {
         body.children.append(media)
         retainedElements.append(media)
         renderMedia()
+
+        if ReactionRules.canReact(to: message) {
+            let reactions = makeReactionsView()
+            reactionsView = reactions
+            if !message.reactions.isEmpty {
+                body.children.append(reactions.element)
+                retainedElements.append(reactions.element)
+                reactionsViewAttached = true
+            }
+            if message.reactions.isEmpty {
+                configureHoverAddReactionButton()
+            }
+        }
     }
 
     /// Called when the owning timeline replaces its rows.
@@ -146,10 +187,152 @@ final class TimelineMessageView {
         bitmaps.removeAll()
         markdown?.dispose()
         markdown = nil
+        reactionsView?.dispose()
+        reactionsView = nil
+        hoverAddReactionButton = nil
         root.contextFlyout = nil
         menu?.items.clear()
         copyItem = nil
+        reactionMenuItem = nil
         menu = nil
+    }
+
+    func updateReactions(_ message: Message) {
+        guard !disposed else { return }
+        self.message = message
+        copyItem?.isEnabled = !message.isDeleted
+        if ReactionRules.canReact(to: message) {
+            if reactionsView == nil {
+                reactionsView = makeReactionsView()
+            }
+            reactionsView?.update(message: message)
+        }
+        syncReactionsAttachment()
+        updateHoverAddReactionEligibility()
+    }
+
+    private func makeReactionsView() -> TimelineReactionsView {
+        let reactions = TimelineReactionsView(message: message, currentProfileID: currentProfileID,
+            onToggle: { [weak self] emoji in
+                guard let self else { return }
+                self.onToggleReaction(emoji, self.message)
+            },
+            onAdd: { [weak self] emoji in
+                guard let self else { return }
+                self.onAddReaction(emoji, self.message)
+            })
+        reactions.onPickerClosed = { [weak self] in
+            self?.reactionsPickerClosed()
+        }
+        return reactions
+    }
+
+    private func attachReactionsElement() {
+        guard !reactionsViewAttached, let reactionsView else { return }
+        body.children.append(reactionsView.element)
+        if !retainedElements.contains(where: { $0 === reactionsView.element }) {
+            retainedElements.append(reactionsView.element)
+        }
+        reactionsViewAttached = true
+    }
+
+    private func detachReactionsElement() {
+        guard reactionsViewAttached, reactionsView != nil, body.children.count > 0 else { return }
+        body.children.removeAt(UInt32(body.children.count - 1))
+        reactionsViewAttached = false
+    }
+
+    private func syncReactionsAttachment() {
+        if ReactionRules.canReact(to: message), !message.reactions.isEmpty {
+            attachReactionsElement()
+        } else if reactionsView?.isPickerOpen != true {
+            detachReactionsElement()
+        }
+    }
+
+    private func reactionsPickerClosed() {
+        guard !disposed else { return }
+        syncReactionsAttachment()
+    }
+
+    private func updateHoverAddReactionEligibility() {
+        guard !disposed else { return }
+        let eligible = ReactionRules.canReact(to: message) && message.reactions.isEmpty
+        if eligible && hoverAddReactionButton == nil {
+            configureHoverAddReactionButton()
+        }
+        hoverAddReactionButton?.visibility = eligible && isHovered ? .visible : .collapsed
+    }
+
+    private func configureHoverAddReactionButton() {
+        guard hoverAddReactionButton == nil else { return }
+        let button = Button()
+        button.width = 24
+        button.height = 24
+        button.minWidth = 0
+        button.minHeight = 0
+        button.padding = .init(left: 0, top: 0, right: 0, bottom: 0)
+        button.borderThickness = .init(left: 1, top: 1, right: 1, bottom: 1)
+        button.cornerRadius = corners(12)
+        button.horizontalAlignment = .right
+        button.verticalAlignment = .top
+        button.margin = .init(left: -24, top: 0, right: 0, bottom: -24)
+        button.horizontalContentAlignment = .center
+        button.verticalContentAlignment = .center
+        button.visibility = .collapsed
+        theme.bind(button) { control, value in
+            control.borderBrush = WindowsTimelineTheme.primary(value, alpha: 35)
+            control.background = WindowsTimelineTheme.primary(value, alpha: 10)
+        }
+
+        let content = Grid()
+        content.width = 24
+        content.height = 24
+        let smile = TextBlock()
+        smile.text = "\u{E76E}"
+        smile.fontFamily = FontFamily("Segoe Fluent Icons")
+        smile.fontSize = 10
+        smile.horizontalAlignment = .center
+        smile.verticalAlignment = .center
+        smile.margin = .init(left: 0, top: 0, right: 2, bottom: 1)
+        theme.bind(smile) { control, value in
+            control.foreground = WindowsTimelineTheme.primary(value, alpha: 190)
+        }
+        content.children.append(smile)
+        let plus = TextBlock()
+        plus.text = "+"
+        plus.fontSize = 8
+        plus.fontWeight = .init(weight: 700)
+        plus.horizontalAlignment = .right
+        plus.verticalAlignment = .bottom
+        plus.margin = .init(left: 0, top: 0, right: 3, bottom: 1)
+        theme.bind(plus) { control, value in
+            control.foreground = WindowsTimelineTheme.primary(value, alpha: 190)
+        }
+        content.children.append(plus)
+        button.content = content
+
+        try? ToolTipService.setToolTip(button, "リアクションを追加")
+        try? AutomationProperties.setName(button, "リアクションを追加")
+        events.append(button.click.addHandler { [weak self, weak button] _, _ in
+            guard let self, let button else { return }
+            self.showReactionPicker(anchoredTo: button)
+        })
+        try? Grid.setColumn(button, 1)
+        root.children.append(button)
+        retainedElements.append(button)
+        retainedElements.append(content)
+        retainedElements.append(smile)
+        retainedElements.append(plus)
+        hoverAddReactionButton = button
+    }
+
+    private func showReactionPicker(anchoredTo target: FrameworkElement) {
+        guard !disposed, ReactionRules.canReact(to: message) else { return }
+        if reactionsView == nil {
+            reactionsView = makeReactionsView()
+        }
+        reactionsView?.showPicker(anchoredTo: target)
     }
 
     private var embeds: [EmbedContent] {

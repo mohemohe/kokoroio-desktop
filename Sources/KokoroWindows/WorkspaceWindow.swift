@@ -335,12 +335,32 @@ final class WorkspaceWindow {
         let messages = store.displayedMessages
         if renderedChannel != store.selectedChannelID || renderedMessages != messages || renderedSearch != store.isShowingSearchResults {
             let changedChannel = renderedChannel != store.selectedChannelID, changedSearch = renderedSearch != store.isShowingSearchResults
-            let follow = !store.isShowingSearchResults && (changedChannel || changedSearch || store.isAtBottom || messages.last?.profile.id == store.profile?.id)
+            let hasNewTailMessage = messages.last?.id != renderedMessages.last?.id
+            let follow = !store.isShowingSearchResults && (changedChannel || changedSearch || store.isAtBottom || (hasNewTailMessage && messages.last?.profile.id == store.profile?.id))
             var reusable: [Int: (Message, TimelineMessageView)] = [:]
             for (message, row) in zip(renderedMessages, messageRows) { reusable[message.id] = (message, row) }
             renderedChannel = store.selectedChannelID; renderedMessages = messages; renderedSearch = store.isShowingSearchResults; messageRows = []
             var elements: [FrameworkElement] = []
             var separators: [Int: (date: Date, element: FrameworkElement)] = [:]
+            func makeRow(_ message: Message, grouped: Bool) -> TimelineMessageView {
+                TimelineMessageView(
+                    message: message,
+                    isGrouped: grouped,
+                    currentProfileID: store.profile?.id,
+                    onToggleReaction: { [weak self] emoji, currentMessage in
+                        guard let self else { return }
+                        Task { await self.store.toggleReaction(emoji, on: currentMessage) }
+                    },
+                    onAddReaction: { [weak self] emoji, currentMessage in
+                        guard let self else { return }
+                        Task { await self.store.addReaction(emoji, to: currentMessage) }
+                    },
+                    onLayoutChange: { [weak self] in
+                        guard let self, store.isAtBottom, !store.isShowingSearchResults else { return }
+                        scrollToBottom()
+                    }
+                )
+            }
             for (index, message) in messages.enumerated() {
                 let startsDay = index == 0 || !WindowsTimelineDate(messages[index - 1].publishedAt).isSameDay(as: WindowsTimelineDate(message.publishedAt))
                 let grouped = index > 0 && !startsDay && !message.isDeleted && !messages[index - 1].isDeleted && messages[index - 1].profile.id == message.profile.id && message.publishedAt.timeIntervalSince(messages[index - 1].publishedAt) < 300
@@ -350,9 +370,21 @@ final class WorkspaceWindow {
                     separators[message.id] = (message.publishedAt, separator); elements.append(separator)
                 }
                 let row: TimelineMessageView, existing = reusable.removeValue(forKey: message.id)
-                if let existing, existing.0 == message, existing.1.isGrouped == grouped { row = existing.1 }
-                else {
-                    existing?.1.dispose(); row = TimelineMessageView(message: message, isGrouped: grouped) { [weak self] in guard let self, store.isAtBottom, !store.isShowingSearchResults else { return }; scrollToBottom() }
+                var sameRenderedContent = false
+                if let existing {
+                    var content = message
+                    content.reactions = existing.0.reactions
+                    content.channel = existing.0.channel
+                    sameRenderedContent = content == existing.0
+                }
+                if let existing, existing.0 == message, existing.1.isGrouped == grouped {
+                    row = existing.1
+                } else if let existing, existing.1.isGrouped == grouped, sameRenderedContent {
+                    row = existing.1
+                    row.updateReactions(message)
+                } else {
+                    existing?.1.dispose()
+                    row = makeRow(message, grouped: grouped)
                 }
                 messageRows.append(row); elements.append(row.element)
             }
