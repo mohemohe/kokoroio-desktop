@@ -13,10 +13,19 @@ Windows SDK / Windows App SDK のメタデータから Swift バインディン�
 
 ## 配布版の起動
 
-GitHub Releases の `KokoroDesktop-<version>-windows-x64.zip` をダウンロードし、すべてのファイルを同じフォルダーへ展開して `KokoroDesktop.exe` を起動します。
+GitHub Releases の `KokoroDesktop-<version>-windows-x64-setup.exe` でユーザー単位にインストールできます。
+`KokoroDesktop-<version>-windows-x64.zip` をすべて同じフォルダーへ展開して `KokoroDesktop.exe` を起動する方法も引き続き利用できます。
 Windows App Runtime 1.7 x64 が必要です。Swift と Visual Studio は不要です。
 ZIP 内の `README.md` にランタイムのインストール先、`version.json` にバージョンとビルド番号を記載しています。
 Windows 版は未署名です。SmartScreen が発行元を確認できない旨を表示する場合があります。
+
+WinSparkle 0.9.4 が公開された安定版のアップデートを確認し、通知・ダウンロード・EdDSA 署名検証を行います。
+確認後、インストーラーが現在の実行ファイルと同じフォルダーへ更新してアプリを再起動します。
+未送信の下書き・添付は非表示のチャンネルも含めて確認し、送信中や下書きがある間は終了を拒否します。
+設定の「アップデート」で手動確認と自動確認の切り替えができます。初回は自動確認が有効で、以後の選択を保持します。
+ZIP 起動からの更新も同じフォルダーへインストールし、アンインストール情報を登録します。
+Windows App Runtime は自動更新の対象外で、引き続き事前のインストールが必要です。
+WinSparkle の EdDSA 署名は更新ファイルの検証用で、Windows の Authenticode 署名とは別です。
 
 ## 開発に必要な環境
 
@@ -56,7 +65,7 @@ Visual Studio の開発環境とユーザーインストールの Swift はス�
 ./scripts/test-windows-smoke.ps1 -OutputName preview -Python 'C:/path/to/python.exe'
 ```
 
-配布用 ZIP は次のスクリプトで生成・検証します。
+配布用 ZIP と Inno Setup インストーラーは次のスクリプトで生成・検証します。
 
 ```powershell
 ./scripts/package-windows.ps1 -Version 0.1.0 -BuildNumber 1
@@ -65,6 +74,8 @@ Visual Studio の開発環境とユーザーインストールの Swift はス�
 
 生成先は `build/windows/packages/0.1.0` です。Swift / Visual C++ ランタイム、生成した WinRT DLL、
 リソース、ライセンス、起動手順、バージョン情報を含み、PDB とテスト用実行ファイルは除外します。
+WinSparkle DLL・ライセンス・公開鍵も同梱します。WinSparkle 0.9.4 と Inno Setup 6.7.3 の取得時に
+固定 SHA-256 を検証してから展開・実行します。公開鍵は `Resources/UpdateSigningPublicKey.txt` と一致する必要があります。
 `-OutputName preview` を渡すと `build/windows/preview` を梱包します。EXE 単体では動きません。
 
 GitHub Actions の通常 CI とタグによる Release は共通の `windows-build.yml` を使い、
@@ -88,7 +99,7 @@ Windows のコントロール、フォント、同義のアイコンを使用し
 | タイムライン | アバター・表示名・時刻・本文と日付区切り。同じ送信者による同じ日の 5 分未満の連続投稿はまとめて表示。以前のメッセージの読み込みはスクロール領域の最上部にあり、取得後も読んでいた位置を維持 |
 | 最新へ移動 | 通常の履歴を読んでいて最下部から離れたときに「最新のメッセージ」をタイムライン下中央に重ねて表示 |
 | 投稿欄 | 一つのカード内に画像プレビュー、入力欄、画像・絵文字・送信アイコン。カード外の下にキー操作のヒント。チャンネルごとに下書きを保持し、文字数カウンターは表示しない |
-| 設定 | 「通知」「接続」の順。システム通知の切り替え、通知対象、通知音、OS の通知許可状態、サーバー・アカウント、ログアウト |
+| 設定 | 「通知」「接続」「アップデート」の順。システム通知の切り替え、通知対象、通知音、OS の通知許可状態、サーバー・アカウント、ログアウト、アップデートの自動確認と手動確認 |
 
 投稿欄では Enter で送信、Shift + Enter で改行します。日本語 IME の変換中と変換確定直後の Enter を
 送信として扱わない判定を入れています。送信上限は 4,000 文字です。
@@ -197,6 +208,7 @@ OS 全体へキーを送る検証は行いません。
 - `Sources/KokoroWindowsState`: UI 非依存の状態管理と通信競合の防止
 - `Sources/KokoroWindows`: WinUI の画面、Markdown 描画、通知、実行時 UI 監査と起動処理
 - `Windows/Native`: App Runtime の bootstrap、Windows メッセージループ、資格情報マネージャー、画像選択、OS 絵文字パネルとウィンドウ操作
+- `Windows/Installer`: WinSparkle が起動するユーザー単位の Inno Setup インストーラー
 - `Windows/WebSocket`: WinHTTP の非同期 WebSocket と、送受信・キャンセルの完了待機
 - `Windows/Generated`: 自動生成した各 DLL の Swift パッケージ（Git 管理対象外）
 

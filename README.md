@@ -42,10 +42,11 @@ Release ビルドは `CONFIGURATION=Release ./scripts/build-app.sh` で作成で
 ## GitHub Actions
 
 - **Build and Test**: ブランチへの push、PR、手動実行でテストと Universal（Apple Silicon / Intel）ビルドを実行し、開発用の ZIP・DMG を artifact に保存します。署名用 Secrets は不要です。
-- **Windows Build and Test**: ブランチへの push、PR、手動実行で Swift 6.4 / MSVC x64 によるテストと Release ビルドを行い、ランタイム同梱の Windows ZIP とチェックサムを artifact に保存します。
-- **Release**: `v1.2.3` などのタグを push すると、同じコミットから macOS / Windows をビルドし、macOS の署名・公証済み ZIP・DMG、Windows x64 ZIP、共通のチェックサムを GitHub Release の下書きに添付します。既存タグを指定した手動実行にも対応します。
+- **Windows Build and Test**: ブランチへの push、PR、手動実行で Swift 6.4 / MSVC x64 によるテストと Release ビルドを行い、ランタイム同梱の Windows ZIP、更新用インストーラー、チェックサムを artifact に保存します。
+- **Release**: `v1.2.3` などのタグを push すると、同じコミットから macOS / Windows をビルドし、macOS の署名・公証済み ZIP・DMG、Windows x64 ZIP とインストーラー、共通のチェックサムを GitHub Release の下書きに添付します。既存タグを指定した手動実行にも対応します。
+- **Update Appcast**: 通常版 Release の公開後に更新ファイルを Ed25519 署名し、`gh-pages` の macOS / Windows 用 appcast を更新して GitHub Pages へ公開します。draft とプレリリースは更新通知に含めません。
 
-macOS の配布には `awayuki-desktop` と同じ名前の署名用 Secrets 7 個を設定してください。Windows 版は未署名で追加の Secrets は不要です。設定内容・タグの形式・公開方法は [docs/releasing.md](docs/releasing.md) に記載しています。
+macOS の配布には署名・公証用 Secrets 7 個、自動更新には両 OS 共通の `SPARKLE_ED25519_PRIVATE_KEY` を設定してください。Windows 版は Authenticode 未署名ですが、更新時には Ed25519 署名を検証します。設定内容・タグの形式・公開方法は [docs/releasing.md](docs/releasing.md) に記載しています。
 
 ## 接続
 
@@ -69,6 +70,7 @@ macOS の配布には `awayuki-desktop` と同じ名前の署名用 Secrets 7 �
 - Action Cable による新着・更新の反映、切断時の再接続
 - 表示中のチャンネルの既読反映
 - macOS のシステム通知、通知からのチャンネル移動、通知音の設定
+- Sparkle によるアップデートの自動確認・ダウンロード・インストール、メニューと設定からの手動確認
 
 通知はアプリが起動し、サーバーと接続している間に受信した新着メッセージが対象です。自分の投稿や、アクティブなアプリで末尾を読んでいるチャンネルの投稿は通知しません。チャンネルの通知設定も考慮します。アプリ終了中のプッシュ通知には対応していません。
 

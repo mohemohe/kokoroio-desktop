@@ -340,6 +340,12 @@ int32_t KokoroPumpMessages(void) {
     MSG message;
     // Yield to Swift even during a sustained stream of native messages.
     for (unsigned count = 0; count < 256 && PeekMessageW(&message, NULL, 0, 0, PM_REMOVE); ++count) {
+        if (message.message == KOKORO_UPDATE_SHUTDOWN_MESSAGE && !message.hwnd) {
+            // Re-evaluate on the UI thread, after preceding input events. A
+            // queued update request must not discard a newly composed draft.
+            if (KokoroUpdateCanShutdown()) return 0;
+            continue;
+        }
         if (message.message == WM_QUIT) return 0;
         if (!preTranslate || !preTranslate(&message)) {
             TranslateMessage(&message);

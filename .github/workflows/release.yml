@@ -192,6 +192,7 @@ jobs:
           cp "macos/KokoroDesktop-$VERSION-universal.zip" .
           cp "macos/KokoroDesktop-$VERSION-universal.dmg" .
           cp "windows/KokoroDesktop-$VERSION-windows-x64.zip" .
+          cp "windows/KokoroDesktop-$VERSION-windows-x64-setup.exe" .
           cat macos/SHA256SUMS.txt windows/SHA256SUMS.txt > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
@@ -206,7 +207,7 @@ jobs:
           generate_release_notes: true
           body: |
             - macOS: Universal ZIP または DMG（Apple Silicon / Intel）
-            - Windows: windows-x64.zip をすべて展開し、KokoroDesktop.exe を起動してください。
+            - Windows: windows-x64-setup.exe でインストール、または windows-x64.zip をすべて展開して KokoroDesktop.exe を起動してください。
 
             Windows 版には [Windows App Runtime 1.7 x64](https://aka.ms/windowsappsdk/1.7/1.7.250909003/windowsappruntimeinstall-x64.exe) が必要です。
             Swift・Visual Studio は不要です。Windows 版は未署名です。詳しい起動手順は ZIP 内の README.md を参照してください。
@@ -216,4 +217,5 @@ jobs:
             artifacts/KokoroDesktop-${{ needs.version.outputs.version }}-universal.zip
             artifacts/KokoroDesktop-${{ needs.version.outputs.version }}-universal.dmg
             artifacts/KokoroDesktop-${{ needs.version.outputs.version }}-windows-x64.zip
+            artifacts/KokoroDesktop-${{ needs.version.outputs.version }}-windows-x64-setup.exe
             artifacts/SHA256SUMS.txt

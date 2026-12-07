@@ -7,6 +7,7 @@ struct KokoroDesktopApp: App {
     @AppStorage(AppTypography.defaultsKey) private var fontScalePercent = AppTypography.defaultPercent
     @StateObject private var notifications: NotificationService
     @StateObject private var store: ChatStore
+    @StateObject private var updates = UpdateService()
 
     init() {
         let notifications = NotificationService()
@@ -30,6 +31,10 @@ struct KokoroDesktopApp: App {
         .defaultSize(width: 1160, height: 780)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("アップデートを確認…", action: updates.checkForUpdates)
+                    .disabled(!updates.canCheckForUpdates)
+            }
             CommandGroup(after: .newItem) {
                 Button("再読み込み") { store.refresh() }
                     .keyboardShortcut("r", modifiers: .command)
@@ -40,6 +45,7 @@ struct KokoroDesktopApp: App {
             SettingsView()
                 .environmentObject(store)
                 .environmentObject(notifications)
+                .environmentObject(updates)
                 .scaledFont(.body)
                 .environment(\.appFontScale, AppTypography.scale(for: fontScalePercent))
         }
@@ -105,6 +111,7 @@ private struct SettingsView: View {
     @Environment(\.openURL) private var openURL
     var body: some View {
         Form {
+            UpdateSettingsView()
             Section {
                 LabeledContent("フォントサイズ") {
                     ScaledPicker(title: "フォントサイズ", selection: $fontScalePercent,
@@ -155,7 +162,7 @@ private struct SettingsView: View {
             }
         }
         .formStyle(.grouped).padding()
-        .frame(width: 480 * max(1, min(fontScale, 1.5)), height: 560 * max(1, min(fontScale, 1.25)))
+        .frame(width: 480 * max(1, min(fontScale, 1.5)), height: 680 * max(1, min(fontScale, 1.25)))
         .task { await notifications.refreshAuthorizationStatus() }
     }
 }
@@ -185,6 +192,7 @@ private struct SettingsPreview: View {
         SettingsView()
             .environmentObject(store)
             .environmentObject(notifications)
+            .environmentObject(UpdateService(startingUpdater: false))
             .scaledFont(.body)
             .environment(\.appFontScale, scale)
     }

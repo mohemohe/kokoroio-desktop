@@ -39,5 +39,17 @@
     <string>NSApplication</string>
     <key>NSUserNotificationAlertStyle</key>
     <string>banner</string>
+    <key>SUFeedURL</key>
+    <string>https://mohemohe.github.io/kokoroio-desktop/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>8QmQ5viYI8q8LiOkf61LiixaG6AgUdB6GIHXWIoidkw=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <true/>
+    <key>SUEnableInstallerLauncherService</key>
+    <true/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
 </dict>
 </plist>

@@ -39,6 +39,8 @@ struct KokoroDesktop {
             application.resources.mergedDictionaries.append(XamlControlsResources())
             let workspace = WorkspaceWindow()
             try workspace.show()
+            WindowsUpdateService.shared.start()
+            defer { WindowsUpdateService.shared.stop() }
             withExtendedLifetime((queue, application, xaml, workspace)) {
                 while !workspace.isClosed && KokoroPumpMessages() != 0 {
                     let deadline = RunLoop.main.limitDate(forMode: .default)

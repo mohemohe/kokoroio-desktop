@@ -96,6 +96,23 @@ ditto "$BUILT_APP" "$APP_PATH"
 INFO_PLIST="${APP_PATH}/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST")" == "$MARKETING_VERSION" ]] || fail 'Built app marketing version does not match VERSION.'
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST")" == "$BUILD_NUMBER" ]] || fail 'Built app build number does not match BUILD_NUMBER.'
+# Xcode's Code Sign on Copy signs the framework, but an ordinary build does not
+# re-sign Sparkle's nested helpers. Sign from the inside out before notarizing.
+SPARKLE_FRAMEWORK="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
+[[ -d "$SPARKLE_FRAMEWORK" ]] || fail 'Sparkle.framework is missing from the app.'
+PUBLIC_KEY="$(tr -d '\r\n' < "${PROJECT_ROOT}/Resources/UpdateSigningPublicKey.txt")"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$INFO_PLIST")" == "$PUBLIC_KEY" ]] || fail 'Sparkle signing public key differs from the Windows public key.'
+HELPER_SIGNING=(--force --sign - --options runtime --timestamp=none)
+if [[ "$SIGNED" == true ]]; then
+  HELPER_SIGNING=(--force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp)
+fi
+for HELPER in XPCServices/Installer.xpc XPCServices/Downloader.xpc Autoupdate Updater.app; do
+  HELPER_PATH="${SPARKLE_FRAMEWORK}/Versions/B/${HELPER}"
+  [[ -e "$HELPER_PATH" ]] || fail "Missing Sparkle helper: ${HELPER}."
+  codesign "${HELPER_SIGNING[@]}" --preserve-metadata=entitlements "$HELPER_PATH"
+done
+codesign "${HELPER_SIGNING[@]}" "$SPARKLE_FRAMEWORK"
+codesign "${HELPER_SIGNING[@]}" --preserve-metadata=entitlements "$APP_PATH"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 # Xcode can inject debugging entitlements even into a Release build. Check both
 # slices of the signed app before submitting it to Apple's notarization service.

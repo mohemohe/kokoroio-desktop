@@ -90,6 +90,7 @@ Invoke-Swift @('build', '--build-system', 'native', '--scratch-path', '.build/wi
 $binaryDirectory = Join-Path $root ".build/windows/spm/x86_64-unknown-windows-msvc/$Configuration"
 if (-not (Test-Path "$binaryDirectory/KokoroDesktop.exe")) { throw "Expected x64 executable missing: $binaryDirectory" }
 $config = Get-Content Windows/projections.json -Raw | ConvertFrom-Json
+$updaterDirectory = & "$PSScriptRoot/prepare-windows-updater.ps1"
 $bootstrap = Join-Path $root ".build/windows/packages/microsoft.windowsappsdk.$($config.windowsAppSDK)/runtimes/win-x64/native/Microsoft.WindowsAppRuntime.Bootstrap.dll"
 Copy-Item -LiteralPath $bootstrap -Destination $binaryDirectory -Force
 
@@ -110,6 +111,8 @@ Get-ChildItem $binaryDirectory -Directory -Filter '*.resources' | Copy-Item -Des
 foreach ($directory in $runtimeDirectories | Select-Object -Unique) {
     Get-ChildItem $directory -Filter '*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination $destination -Force
 }
+Copy-Item -LiteralPath "$updaterDirectory/x64/Release/WinSparkle.dll" -Destination $destination -Force
+Copy-Item -LiteralPath 'Resources/UpdateSigningPublicKey.txt' -Destination "$destination/update-signing-public-key.txt" -Force
 $licenses = Join-Path $destination 'licenses'
 New-Item -ItemType Directory -Force $licenses | Out-Null
 Copy-Item ".build/windows/packages/thebrowsercompany.swiftwinrt.$($config.generator)/license.txt" "$licenses/swift-winrt.txt" -Force
@@ -120,6 +123,8 @@ Copy-Item '.build/windows/spm/checkouts/swift-markdown/NOTICE.txt' "$licenses/sw
 Copy-Item '.build/windows/spm/checkouts/swift-cmark/COPYING' "$licenses/swift-cmark.txt" -Force
 Copy-Item 'Sources/KokoroWindows/Resources/emoji-LICENSE.txt' "$licenses/emoji-data.txt" -Force
 Copy-Item 'Sources/KokoroWindows/Resources/emoji-provenance.txt' "$licenses/emoji-data-provenance.txt" -Force
+Copy-Item -LiteralPath "$updaterDirectory/COPYING" -Destination "$licenses/winsparkle.txt" -Force
+Copy-Item -LiteralPath "$updaterDirectory/COPYING.expat" -Destination "$licenses/winsparkle-expat.txt" -Force
 Write-Host "Application: $destination/KokoroDesktop.exe"
 if ($Run) { Start-Process -FilePath "$destination/KokoroDesktop.exe" -WorkingDirectory $destination -WindowStyle Hidden }
 } finally {

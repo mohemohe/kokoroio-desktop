@@ -75,6 +75,11 @@ public final class WindowsChatStore {
     public var composerImages: [WindowsComposerImage] { selectedChannelID.flatMap { imagesByChannel[$0] } ?? [] }
     public var composedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     public var imageSignedIDs: [String] { composerImages.compactMap { $0.upload?.signedID } }
+    /// Includes inactive channels so an update never discards an unseen draft or upload.
+    public var hasUnsavedComposition: Bool {
+        isSending || drafts.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || imagesByChannel.values.contains { !$0.isEmpty }
+    }
     public var channelSections: [WindowsChannelSection] {
         let sorted = channels.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         return [

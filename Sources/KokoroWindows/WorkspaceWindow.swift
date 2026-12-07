@@ -244,7 +244,12 @@ final class WorkspaceWindow {
 
     private func configureEvents() {
         guard composer.tag == nil else { return }; composer.tag = "configured"
-        composer.textChanged.addHandler { [weak self] _, _ in guard let self, !rendering else { return }; store.draft = composer.text; composerView.refresh() }
+        composer.textChanged.addHandler { [weak self] _, _ in
+            guard let self, !rendering else { return }
+            store.draft = composer.text
+            KokoroSetUpdateCanShutdown(store.hasUnsavedComposition ? 0 : 1)
+            composerView.refresh()
+        }
         composer.textCompositionStarted.addHandler { [weak self] _, _ in self?.composing = true }
         composer.textCompositionEnded.addHandler { [weak self] _, _ in self?.composing = false; self?.compositionEndedAt = Date() }
         composer.keyUp.addHandler { [weak self] _, args in if args?.key == .enter { self?.compositionEndedAt = .distantPast } }
@@ -286,6 +291,7 @@ final class WorkspaceWindow {
         try? history.updateLayout(); _ = try? scroll.changeView(nil, max(0, oldOffset + scroll.extentHeight - oldHeight), nil, true); updateTimelineActions()
     }
     private func render() {
+        KokoroSetUpdateCanShutdown(store.hasUnsavedComposition ? 0 : 1)
         guard !isClosed, !rendering else { return }; rendering = true; defer { rendering = false }
         if renderedChannel != store.selectedChannelID || renderedSearch != store.isShowingSearchResults || renderedSearchOpen != store.isSearchOpen { timelineGeneration = UUID() }
         renderedSearchOpen = store.isSearchOpen

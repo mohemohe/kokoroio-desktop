@@ -126,6 +126,40 @@ final class WindowsChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdateShutdownGuardIncludesInactiveChannelDraftsAndAttachments() async throws {
+        let service = FakeService(), images = FakeImageService()
+        let store = WindowsChatStore(usesRealtime: false, defaults: isolatedDefaults(), imageService: images,
+            makeClient: { _, _ in service })
+        await store.signIn(server: "https://kokoro.io", token: "test")
+        XCTAssertFalse(store.hasUnsavedComposition)
+        store.draft = "not sent"
+        await store.selectChannel("CHAN02")
+        XCTAssertTrue(store.hasUnsavedComposition)
+        await store.selectChannel("CHAN01")
+        store.draft = " \n "
+        XCTAssertFalse(store.hasUnsavedComposition)
+        store.addImages([try temporaryImage()])
+        await store.selectChannel("CHAN02")
+        XCTAssertTrue(store.hasUnsavedComposition)
+        store.signOut()
+        XCTAssertFalse(store.hasUnsavedComposition)
+    }
+
+    @MainActor
+    func testUpdateShutdownGuardRemainsActiveDuringSendWithoutCurrentDraft() async {
+        let service = FakeService(), store = await connected(service)
+        service.suspendSend = true
+        store.draft = "in flight"
+        let sending = Task { await store.send() }
+        await waitUntil { service.pendingSend != nil }
+        store.draft = ""
+        XCTAssertTrue(store.hasUnsavedComposition)
+        service.pendingSend?.resume(returning: service.message(id: 2))
+        await sending.value
+        XCTAssertFalse(store.hasUnsavedComposition)
+    }
+
+    @MainActor
     func testChannelDraftsAndSignOut() async {
         let store = await connected(FakeService())
         store.draft = "first"

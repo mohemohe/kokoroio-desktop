@@ -2,7 +2,7 @@ name: Build and Test
 
 on:
   push:
-    branches: ['**']
+    branches: ['**', '!gh-pages']
   pull_request:
   workflow_dispatch:
 
@@ -35,6 +35,11 @@ jobs:
 
       - name: Test
         run: swift test --scratch-path .build/ci-tests --parallel
+
+      - name: Test update feed generation and signatures
+        env:
+          OPENSSL: /opt/homebrew/opt/openssl@3/bin/openssl
+        run: python3 -m unittest discover -s scripts -p 'test_update_appcast.py'
 
       - name: Build and package (ad-hoc signature)
         env:

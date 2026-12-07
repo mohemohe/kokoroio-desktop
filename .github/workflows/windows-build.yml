@@ -60,6 +60,7 @@ jobs:
           name: ${{ inputs.artifact-name }}
           path: |
             build/windows/packages/${{ inputs.version }}/KokoroDesktop-${{ inputs.version }}-windows-x64.zip
+            build/windows/packages/${{ inputs.version }}/KokoroDesktop-${{ inputs.version }}-windows-x64-setup.exe
             build/windows/packages/${{ inputs.version }}/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}

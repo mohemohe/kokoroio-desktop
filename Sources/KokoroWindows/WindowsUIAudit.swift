@@ -228,27 +228,34 @@ enum WindowsUIAudit {
         var failures = snapshot.inspectionFailures
         func expect(_ condition: Bool, _ message: String) { if !condition { failures.append(message) } }
         let headings = snapshot.nodes.filter { $0.kind == "TextBlock" && $0.fontSize == 13 && $0.fontWeight == 600 }
-        expect(headings.compactMap(\.text) == ["通知", "接続"], "Settings must contain exactly two ordered sections: notifications, connection.")
+        expect(headings.compactMap(\.text) == ["通知", "接続", "アップデート"], "Settings section order must be notifications, connection, updates.")
         for text in ["接続済み", "接続中…", "再接続中…", "未接続"] {
             expect(snapshot.matching(text).isEmpty, "Settings must not show realtime connection status (\(text)).")
         }
         let toggles = snapshot.nodes.filter { $0.kind == "ToggleSwitch" }
-        expect(toggles.count == 2, "Settings requires notification and sound switches.")
+        expect(toggles.count == 3, "Settings requires notification, sound, and automatic-update switches.")
         expect(snapshot.matching("システム通知を表示").count == 1, "System-notification label must match macOS.")
         expect(snapshot.matching("通知の対象").count == 1, "Notification target row is missing.")
         expect(snapshot.matching("通知音を鳴らす").count == 1, "Notification sound row is missing.")
         let targets = snapshot.nodes.filter { $0.kind == "ComboBox" }
         expect(targets.count == 1 && targets.first?.enabled == notificationsEnabled, "Notification target must follow notification-switch availability.")
-        if toggles.count == 2 { expect(toggles[1].enabled == notificationsEnabled, "Notification sound must follow notification-switch availability.") }
+        if toggles.count == 3 {
+            expect(toggles[1].enabled == notificationsEnabled, "Notification sound must follow notification-switch availability.")
+            expect(toggles[2].enabled == WindowsUpdateService.shared.isAvailable, "Automatic-update switch must reflect updater availability.")
+        }
+        expect(snapshot.matching("アップデートを自動で確認").count == 1, "Automatic-update label is missing.")
+        let updateChecks = snapshot.matching("アップデートを確認…")
+        expect(updateChecks.count == 1 && updateChecks.first?.enabled == WindowsUpdateService.shared.isAvailable,
+               "Manual update check must reflect updater availability.")
         expect(!snapshot.nodes.contains { $0.kind == "PasswordBox" }, "Settings must not require a separate image-upload credential.")
         expect(snapshot.matching("サーバー").count == 1, "Connection section must show the server.")
         expect(snapshot.matching("アカウント").count == (signedIn ? 1 : 0), "Account row must follow signed-in state.")
         expect(snapshot.matching("ログアウト").count == (signedIn ? 1 : 0), "Logout must follow signed-in state.")
-        if headings.count == 2, let connectionY = headings[1].bounds?.y {
-            expect(toggles.allSatisfy { ($0.bounds?.y ?? .infinity) < connectionY }, "Notification switches must remain in the notification section.")
+        if headings.count == 3, let connectionY = headings[1].bounds?.y {
+            expect(toggles.prefix(2).allSatisfy { ($0.bounds?.y ?? .infinity) < connectionY }, "Notification switches must remain in the notification section.")
         }
         if let size = snapshot.nodes.first?.bounds {
-            expect(abs(size.width - 480) < 2 && abs(size.height - 470) < 2, "Settings content must retain the macOS 480 by 470 point size.")
+            expect(abs(size.width - 480) < 2 && abs(size.height - 600) < 2, "Settings content must leave room for update controls at 480 by 600 points.")
         }
         return failures
     }

@@ -24,6 +24,9 @@ final class WindowsSettingsWindow {
     private var renderedTheme: ElementTheme?
     private var accountRow: FrameworkElement!
     private let signOut = Button()
+    private let automaticUpdates = ToggleSwitch()
+    private let checkForUpdates = Button()
+    private let updateStatus = TextBlock()
     private var updating = false
     private var closed = false
 
@@ -100,6 +103,22 @@ final class WindowsSettingsWindow {
         signOut.click.addHandler { _, _ in onSignOut() }
         connectionSection.children.append(signOut)
 
+        let updateSection = section("アップデート", in: form)
+        configureSwitch(automaticUpdates)
+        primaryControls.append(automaticUpdates)
+        updateSection.children.append(row("アップデートを自動で確認", control: automaticUpdates))
+        checkForUpdates.content = "アップデートを確認…"
+        checkForUpdates.minHeight = 28
+        checkForUpdates.fontSize = 13
+        primaryControls.append(checkForUpdates)
+        checkForUpdates.click.addHandler { _, _ in WindowsUpdateService.shared.checkForUpdates() }
+        updateSection.children.append(checkForUpdates)
+        updateStatus.fontSize = 12
+        updateStatus.textWrapping = .wrap
+        primaryLabels.append(updateStatus)
+        updateSection.children.append(updateStatus)
+        updateSection.children.append(caption("更新を通知し、確認後にダウンロード・インストールします。未送信の下書きや添付がある間は終了しません。"))
+
         scroll.content = form
         scroll.horizontalScrollBarVisibility = .disabled
         scroll.verticalScrollBarVisibility = .auto
@@ -118,6 +137,10 @@ final class WindowsSettingsWindow {
         sound.toggled.addHandler { [weak self] _, _ in
             guard let self, !updating else { return }
             store.notificationSoundEnabled = sound.isOn
+        }
+        automaticUpdates.toggled.addHandler { [weak self] _, _ in
+            guard let self, !updating else { return }
+            WindowsUpdateService.shared.automaticChecksEnabled = automaticUpdates.isOn
         }
         window.activated.addHandler { [weak self] _, _ in self?.refresh() }
         scroll.actualThemeChanged.addHandler { [weak self] _, _ in self?.refreshThemeColors() }
@@ -140,13 +163,17 @@ final class WindowsSettingsWindow {
         accountValue.text = store.profile.map { "@" + $0.screenName } ?? ""
         accountRow.visibility = store.profile == nil ? .collapsed : .visible
         signOut.visibility = store.profile == nil ? .collapsed : .visible
+        automaticUpdates.isOn = WindowsUpdateService.shared.automaticChecksEnabled
+        automaticUpdates.isEnabled = WindowsUpdateService.shared.isAvailable
+        checkForUpdates.isEnabled = WindowsUpdateService.shared.isAvailable
+        updateStatus.text = WindowsUpdateService.shared.status
         refreshThemeColors()
     }
 
     func show() {
         try? window.activate()
         let scale = scroll.xamlRoot?.rasterizationScale ?? 1
-        try? window.appWindow.resizeClient(.init(width: Int32(480 * scale), height: Int32(470 * scale)))
+        try? window.appWindow.resizeClient(.init(width: Int32(480 * scale), height: Int32(600 * scale)))
     }
 
     func close() { if !closed { try? window.close() } }
@@ -200,7 +227,7 @@ final class WindowsSettingsWindow {
 
     private func configureSwitch(_ toggle: ToggleSwitch) {
         // WinUI otherwise adds 10 points above and below the 20-point switch.
-        // Compact rows keep the complete grouped form inside the macOS 470-point layout.
+        // Keep grouped rows compact while leaving room for the update controls.
         _ = toggle.resources.insert("ToggleSwitchPreContentMargin", Double(2))
         _ = toggle.resources.insert("ToggleSwitchPostContentMargin", Double(2))
         toggle.onContent = ""

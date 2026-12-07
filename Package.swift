@@ -32,6 +32,7 @@ let desktopTargets: [Target] = [
 ]
 #else
 let uiDependencies: [Package.Dependency] = [
+    .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
     .package(url: "https://github.com/gonzalezreal/textual", from: "0.5.0"),
     .package(url: "https://github.com/klaaspieter/swift-emoji", from: "0.1.1")
 ]
@@ -40,7 +41,8 @@ let coreExcludes: [String] = []
 let testExcludes: [String] = []
 let desktopTargets: [Target] = [
     .executableTarget(name: "KokoroDesktop", dependencies: [
-        "KokoroCore", .product(name: "Textual", package: "textual")
+        "KokoroCore", .product(name: "Textual", package: "textual"),
+        .product(name: "Sparkle", package: "Sparkle")
     ])
 ]
 #endif
