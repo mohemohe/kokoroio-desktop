@@ -452,6 +452,26 @@ private extension KeyedDecodingContainer {
     }
 }
 
+public struct MessageReaction: Codable, Hashable, Sendable {
+    public let emoji: String
+    public let count: Int
+    public let profileIDs: [String]
+
+    public init(emoji: String, count: Int, profileIDs: [String]) {
+        self.emoji = emoji; self.count = count; self.profileIDs = profileIDs
+    }
+
+    enum CodingKeys: String, CodingKey { case emoji, count; case profileIDs = "profile_ids" }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let profileIDs = try values.decodeIfPresent([String].self, forKey: .profileIDs) ?? []
+        self.init(emoji: try values.decode(String.self, forKey: .emoji),
+                  count: try values.decodeIfPresent(Int.self, forKey: .count) ?? profileIDs.count,
+                  profileIDs: profileIDs)
+    }
+}
+
 public struct Message: Codable, Identifiable, Hashable, Sendable {
     /// Message IDs are database integers, unlike the Hashid strings used by other API entities.
     public var id: Int
@@ -468,24 +488,26 @@ public struct Message: Codable, Identifiable, Hashable, Sendable {
     public var expandEmbedContents: Bool
     public var embeddedURLs: [URL]
     public var embedContents: [EmbedContent]
+    public var reactions: [MessageReaction]
     public var channel: Channel
     public var profile: Profile
     public var text: String { plaintextContent.isEmpty ? rawContent : plaintextContent }
     public var isDeleted: Bool { status != "active" }
 
-    public init(id: Int, idempotentKey: String = UUID().uuidString.lowercased(), displayName: String = "", avatar: URL? = nil, avatars: [Avatar] = [], status: String = "active", htmlContent: String = "", plaintextContent: String = "", rawContent: String = "", publishedAt: Date = Date(), nsfw: Bool = false, expandEmbedContents: Bool = true, embeddedURLs: [URL] = [], embedContents: [EmbedContent] = [], channel: Channel, profile: Profile) {
+    public init(id: Int, idempotentKey: String = UUID().uuidString.lowercased(), displayName: String = "", avatar: URL? = nil, avatars: [Avatar] = [], status: String = "active", htmlContent: String = "", plaintextContent: String = "", rawContent: String = "", publishedAt: Date = Date(), nsfw: Bool = false, expandEmbedContents: Bool = true, embeddedURLs: [URL] = [], embedContents: [EmbedContent] = [], channel: Channel, profile: Profile, reactions: [MessageReaction] = []) {
         self.id = id; self.idempotentKey = idempotentKey; self.displayName = displayName.isEmpty ? profile.displayName : displayName
         self.avatar = avatar; self.avatars = avatars; self.status = status; self.htmlContent = htmlContent
         self.plaintextContent = plaintextContent; self.rawContent = rawContent; self.publishedAt = publishedAt
         self.nsfw = nsfw; self.channel = channel; self.profile = profile
         self.expandEmbedContents = expandEmbedContents; self.embeddedURLs = embeddedURLs
+        self.reactions = reactions
         self.embedContents = embedContents.enumerated().sorted {
             $0.element.position == $1.element.position ? $0.offset < $1.offset : $0.element.position < $1.element.position
         }.map(\.element)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, avatar, avatars, status, nsfw, channel, profile
+        case id, avatar, avatars, status, nsfw, channel, profile, reactions
         case idempotentKey = "idempotent_key", displayName = "display_name", htmlContent = "html_content"
         case plaintextContent = "plaintext_content", rawContent = "raw_content", publishedAt = "published_at"
         case expandEmbedContents = "expand_embed_contents", embeddedURLs = "embedded_urls", embedContents = "embed_contents"
@@ -508,6 +530,7 @@ public struct Message: Codable, Identifiable, Hashable, Sendable {
                   embeddedURLs: values.embedArray(URL.self, forKey: .embeddedURLs).compactMap(safeEmbedURL),
                   embedContents: values.embedArray(EmbedContent.self, forKey: .embedContents),
                   channel: try values.decode(Channel.self, forKey: .channel),
-                  profile: try values.decode(Profile.self, forKey: .profile))
+                  profile: try values.decode(Profile.self, forKey: .profile),
+                  reactions: try values.decodeIfPresent([MessageReaction].self, forKey: .reactions) ?? [])
     }
 }

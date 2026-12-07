@@ -106,6 +106,19 @@ public final class APIClient: @unchecked Sendable {
         ])
     }
 
+    public func addReaction(messageID: Int, emoji: String) async throws -> Message {
+        try await updateReaction(messageID: messageID, emoji: emoji, method: "PUT")
+    }
+
+    public func removeReaction(messageID: Int, emoji: String) async throws -> Message {
+        try await updateReaction(messageID: messageID, emoji: emoji, method: "DELETE")
+    }
+
+    public func reactions(messageID: Int) async throws -> [MessageReaction] {
+        guard messageID > 0 else { throw APIError.invalidIdentifier }
+        return try await request(path: ["messages", String(messageID), "reactions"])
+    }
+
     /// Uploads an image to the connected server. The signed ID is submitted separately from message text.
     public func uploadImage(data: Data, fileName: String, mimeType: String) async throws -> ImageUpload {
         // The server detects the image format from bytes, including generic binary uploads.
@@ -142,12 +155,40 @@ public final class APIClient: @unchecked Sendable {
         guard !id.isEmpty, id.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else { throw APIError.invalidIdentifier }
     }
 
+    private func updateReaction(messageID: Int, emoji: String, method: String) async throws -> Message {
+        guard messageID > 0, !emoji.isEmpty,
+              emoji.utf8.allSatisfy({ $0 != 0x2F && $0 > 0x20 && $0 != 0x7F }) else { throw APIError.invalidIdentifier }
+        return try await request(path: ["messages", String(messageID), "reactions"], method: method,
+                                 encodedPath: [Self.percentEncodedPathComponent(emoji)])
+    }
+
+    private static func percentEncodedPathComponent(_ value: String) -> String {
+        let unreserved = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".utf8)
+        let hexDigits: [Character] = Array("0123456789ABCDEF")
+        var result = ""
+        result.reserveCapacity(value.utf8.count)
+        for byte in value.utf8 {
+            if unreserved.contains(byte), let scalar = UnicodeScalar(UInt32(byte)) {
+                result += String(scalar)
+            } else {
+                result.append("%")
+                result.append(hexDigits[Int(byte >> 4)])
+                result.append(hexDigits[Int(byte & 0x0F)])
+            }
+        }
+        return result
+    }
+
     private func request<T: Decodable>(path: [String], method: String = "GET", query: [URLQueryItem] = [], body: [String: Any]? = nil,
-                                       rawBody: Data? = nil, contentType: String? = nil, timeoutInterval: TimeInterval = 30) async throws -> T {
+                                       rawBody: Data? = nil, contentType: String? = nil, timeoutInterval: TimeInterval = 30,
+                                       encodedPath: [String] = []) async throws -> T {
         let validated = try Self.validatedServerURL(baseURL.absoluteString)
         var url = validated.appendingPathComponent("api").appendingPathComponent("v1")
         for component in path { url.appendPathComponent(component) }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw APIError.invalidServerURL }
+        if !encodedPath.isEmpty {
+            components.percentEncodedPath = components.percentEncodedPath + "/" + encodedPath.joined(separator: "/")
+        }
         components.queryItems = query.isEmpty ? nil : query
         guard let endpoint = components.url else { throw APIError.invalidServerURL }
         var request = URLRequest(url: endpoint)
