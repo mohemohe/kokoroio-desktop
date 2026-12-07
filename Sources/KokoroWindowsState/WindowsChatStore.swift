@@ -65,13 +65,13 @@ public final class WindowsChatStore {
     public var isActive = true
     public var isAtBottom = true
     public var notificationsEnabled: Bool {
-        didSet { defaults.set(notificationsEnabled, forKey: "windows.notifications.enabled"); onChange?() }
+        didSet { defaults.set(notificationsEnabled, forKey: "windows.notifications.enabled"); flushDefaults(); onChange?() }
     }
     public var notificationTarget: DesktopNotificationTarget {
-        didSet { defaults.set(notificationTarget.rawValue, forKey: "windows.notifications.target"); onChange?() }
+        didSet { defaults.set(notificationTarget.rawValue, forKey: "windows.notifications.target"); flushDefaults(); onChange?() }
     }
     public var notificationSoundEnabled: Bool {
-        didSet { defaults.set(notificationSoundEnabled, forKey: "windows.notifications.soundEnabled"); onChange?() }
+        didSet { defaults.set(notificationSoundEnabled, forKey: "windows.notifications.soundEnabled"); flushDefaults(); onChange?() }
     }
     public var serverAddress: String { serverURL?.absoluteString ?? "https://kokoro.io" }
     public private(set) var pinnedChannelIDs: Set<String> = []
@@ -249,8 +249,13 @@ public final class WindowsChatStore {
         guard let pinsKey, channels.contains(where: { $0.id == id }) else { return }
         if !pinnedChannelIDs.insert(id).inserted { pinnedChannelIDs.remove(id) }
         defaults.set(pinnedChannelIDs.sorted(), forKey: pinsKey)
+        flushDefaults()
         onChange?()
     }
+
+    /// swift-corelibs-foundation (Windows) keeps `UserDefaults` writes in memory and only
+    /// writes the plist on `synchronize()`; without it every change is lost on exit.
+    private func flushDefaults() { _ = defaults.synchronize() }
 
     public func addImages(_ urls: [URL]) {
         guard let id = selectedChannelID, selectedChannel?.membership?.canPost == true,

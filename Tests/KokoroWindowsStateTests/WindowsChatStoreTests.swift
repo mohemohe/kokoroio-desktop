@@ -133,6 +133,16 @@ private final class FakeRealtimeClient: WindowsRealtimeClient {
     }
 }
 
+/// Records what was in the store each time it was flushed: on Windows, unsynchronized writes never reach disk.
+private final class SynchronizationRecordingDefaults: UserDefaults, @unchecked Sendable {
+    private(set) var synchronizedSnapshots: [[String: Any]] = []
+
+    override func synchronize() -> Bool {
+        synchronizedSnapshots.append(dictionaryRepresentation())
+        return super.synchronize()
+    }
+}
+
 final class WindowsChatStoreTests: XCTestCase {
     private var defaultsSuites: [String] = []
     private var temporaryImages: [URL] = []
@@ -1002,6 +1012,30 @@ final class WindowsChatStoreTests: XCTestCase {
         service.user = Profile(id: "USER02")
         _ = await store.signIn(server: "http://localhost:8765", token: "test-token")
         XCTAssertTrue(store.pinnedChannelIDs.isEmpty)
+    }
+
+    @MainActor
+    func testPinAndNotificationChangesAreFlushedToPersistentStorage() async throws {
+        let suite = "KokoroWindowsStateTests.\(UUID().uuidString)"
+        defaultsSuites.append(suite)
+        let defaults = try XCTUnwrap(SynchronizationRecordingDefaults(suiteName: suite))
+        let store = await connected(FakeService(), defaults: defaults)
+        let pinsKey = "windows.pinnedChannels.http://localhost:8765.USER01"
+
+        store.togglePin("CHAN02")
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?[pinsKey] as? [String], ["CHAN02"])
+        store.togglePin("CHAN01")
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?[pinsKey] as? [String], ["CHAN01", "CHAN02"])
+        store.togglePin("CHAN02")
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?[pinsKey] as? [String], ["CHAN01"])
+
+        store.notificationsEnabled = false
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?["windows.notifications.enabled"] as? Bool, false)
+        store.notificationTarget = .allMessages
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?["windows.notifications.target"] as? String,
+                       DesktopNotificationTarget.allMessages.rawValue)
+        store.notificationSoundEnabled = false
+        XCTAssertEqual(defaults.synchronizedSnapshots.last?["windows.notifications.soundEnabled"] as? Bool, false)
     }
 
     @MainActor
