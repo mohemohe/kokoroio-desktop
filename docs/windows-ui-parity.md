@@ -33,6 +33,7 @@
 | 最新へ移動 | `最新のメッセージ` をタイムライン下中央に重ねる。通常の履歴を読んでいて最下部から離れているときだけ。検索中・初回読み込み中には出さない | `WorkspaceWindow.updateTimelineActions` | 最下部・過去・検索の 3 状態 |
 | メッセージ | 通常行はアバター 38、表示名 13、隣に時刻 11、本文 13。余白は左右 26、通常上下 9、連続行上下 3。同一送信者・日付内・5 分未満の連続行をまとめる | `TimelineMessageView`、`WorkspaceWindow` | 通常行、連続行、日付区切り、削除済み投稿の画面 |
 | 画像・埋め込み | アバター、本文の書式、画像、リンク等の埋め込みを表示。センシティブなメディアは操作前に要求しない | `TimelineMessageView`、`TimelineMarkdownView` | 画像入り fixture、表示制限前後、Markdown fixture |
+| リアクション | SwiftUI の `MessageReactionsView` が本文・埋め込みの下に絵文字と件数のチップを表示し、自分のものを強調する。チップのクリックで追加・再クリックで取り消す。`EmojiPickerView` のポップオーバーはチップ列末尾・行ホバー時の追加ボタンまたはコンテキストメニューから開く。削除済みでは表示しない | `TimelineReactionsView`、`WindowsEmojiPickerFlyout` の Flyout、チップ列末尾・行ホバー時の追加ボタン、コンテキストメニュー | チップと自分の強調、追加・取り消し、ピッカー、ホバーとメニュー操作、削除済み非表示 |
 
 ## 投稿欄
 
