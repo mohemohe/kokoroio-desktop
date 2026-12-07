@@ -400,8 +400,14 @@ private struct ChatTimelineView: View {
                             }
                             ForEach(Array(displayedMessages.enumerated()), id: \.element.id) { index, message in
                                 if startsDay(at: index) { daySeparator(message.publishedAt) }
-                                MessageRow(message: message, isGrouped: groupsWithPrevious(at: index))
-                                    .id(message.id)
+                                MessageRow(
+                                    message: message,
+                                    isGrouped: groupsWithPrevious(at: index),
+                                    currentProfileID: store.profile?.id,
+                                    onToggleReaction: { store.toggleReaction($0, on: message) },
+                                    onAddReaction: { store.addReaction($0, to: message) }
+                                )
+                                .id(message.id)
                             }
                         }
                         Color.clear

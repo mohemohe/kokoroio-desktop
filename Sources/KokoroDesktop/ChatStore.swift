@@ -64,6 +64,10 @@ final class ChatStore: ObservableObject {
     private var seenEvents: Set<Int> = []
     private var eventRevision = 0
     private var messageRevisions: [Int: Int] = [:]
+    private var loadedRevisions: [Int: Int] = [:]
+    private var deferredUpdates: [Int: (message: Message, revision: Int)] = [:]
+    private var deferredUpdateOrder: [Int] = []
+    private static let maximumDeferredUpdates = 200
     private var readTasks: [String: Task<Void, Never>] = [:]
     private var isConversationActive = false
     private var activityObserver: NSObjectProtocol?
@@ -73,6 +77,7 @@ final class ChatStore: ObservableObject {
     private var embedFallback = MessageEmbedFallback()
     private var embedFallbackTask: Task<Void, Never>?
     private var embedFallbackRequestID: UUID?
+    private var reactionInFlight: Set<String> = []
 
     init(notifications: NotificationService, defaults: UserDefaults = .standard) {
         self.notifications = notifications
@@ -352,6 +357,7 @@ final class ChatStore: ObservableObject {
         let requestID = UUID()
         searchRequestID = requestID
         let session = sessionID
+        let startedRevision = eventRevision
         searchResults = []
         searchError = nil
         isSearching = true
@@ -360,7 +366,14 @@ final class ChatStore: ObservableObject {
                 let found = try await api.searchMessages(channelID: channelID, query: query)
                 guard let self, self.sessionID == session, self.searchRequestID == requestID,
                       self.selectedChannelID == channelID, self.isSearchOpen else { return }
-                self.searchResults = found.sorted { $0.id < $1.id }
+                var published: [Message] = []
+                for result in found.sorted(by: { $0.id < $1.id }) {
+                    let reconciled = self.reconcileResponseMessage(result, channelID: channelID, startedAt: startedRevision)
+                    if case .deferred = reconciled.source, reconciled.message.isDeleted { continue }
+                    if case .cache = reconciled.source, reconciled.message.isDeleted { continue }
+                    published.append(reconciled.message)
+                }
+                self.searchResults = published
                 self.isSearching = false
                 self.searchTask = nil
             } catch {
@@ -430,6 +443,150 @@ final class ChatStore: ObservableObject {
                 self.errorMessage = error.localizedDescription + " 入力内容は保持されています。同じ内容を再送すると重複投稿を防ぎます。"
             }
         }
+    }
+
+    func toggleReaction(_ emoji: String, on message: Message) {
+        updateReaction(emoji, on: message, alwaysAdd: false)
+    }
+
+    func addReaction(_ emoji: String, to message: Message) {
+        updateReaction(emoji, on: message, alwaysAdd: true)
+    }
+
+    private func updateReaction(_ emoji: String, on message: Message, alwaysAdd: Bool) {
+        let currentMessage = freshestStoredMessage(id: message.id, channelID: message.channel.id) ?? message
+        guard ReactionRules.canReact(to: message), ReactionRules.canReact(to: currentMessage), let api = client, let profile else { return }
+        let key = "\(currentMessage.id)|\(emoji)"
+        guard !reactionInFlight.contains(key) else { return }
+        let action: ReactionRules.Action = alwaysAdd ? .add : ReactionRules.toggleAction(for: emoji, in: currentMessage, profileID: profile.id)
+        if action == .add, ReactionRules.exceedsKindLimit(adding: emoji, to: currentMessage) {
+            errorMessage = "リアクションは1つのメッセージにつき20種類までです"
+            return
+        }
+        let requestRevision = messageRevisions[currentMessage.id] ?? 0
+        reactionInFlight.insert(key)
+        let session = sessionID
+        Task {
+            defer {
+                if self.sessionID == session { self.reactionInFlight.remove(key) }
+            }
+            do {
+                let updated: Message
+                if action == .remove {
+                    updated = try await api.removeReaction(messageID: currentMessage.id, emoji: emoji)
+                } else {
+                    updated = try await api.addReaction(messageID: currentMessage.id, emoji: emoji)
+                }
+                guard self.sessionID == session else { return }
+                if (self.messageRevisions[currentMessage.id] ?? 0) == requestRevision {
+                    self.applyReactionResponse(updated)
+                } else {
+                    await self.reconcileReactionResponse(messageID: currentMessage.id, channelID: currentMessage.channel.id, api: api, session: session)
+                }
+            } catch {
+                guard self.sessionID == session else { return }
+                self.errorMessage = "リアクションを更新できませんでした: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func applyReactionResponse(_ message: Message) {
+        let channelID = message.channel.id
+        guard channels.contains(where: { $0.id == channelID }) else { refresh(); return }
+        let cachedCopy = cache[channelID]?.first(where: { $0.id == message.id })
+        let searchCopy = searchResults?.first(where: { $0.id == message.id })
+        let deferred = deferredUpdates[message.id]
+        let cacheIsDeleted = cachedCopy?.isDeleted == true
+        let searchIsDeleted = searchCopy?.isDeleted == true
+        let deferredIsDeleted = deferred.map { $0.message.isDeleted } == true
+        let hasDeletedCopy = cacheIsDeleted || searchIsDeleted || deferredIsDeleted
+        let canPatchCache = cachedCopy != nil && !cacheIsDeleted
+        let canPatchSearch = searchCopy != nil && !searchIsDeleted
+        let canPatchDeferred = deferred != nil && !deferredIsDeleted
+        let shouldRecordDeferred = deferred == nil && cachedCopy == nil && !hasDeletedCopy
+        guard canPatchCache || canPatchSearch || canPatchDeferred || shouldRecordDeferred else { return }
+
+        var preservesRenderedContent = false
+        if let cachedCopy, canPatchCache {
+            preservesRenderedContent = sameRenderedContent(cachedCopy, message)
+        } else if let searchCopy, canPatchSearch {
+            preservesRenderedContent = sameRenderedContent(searchCopy, message)
+        } else if let deferred, canPatchDeferred {
+            preservesRenderedContent = sameRenderedContent(deferred.message, message)
+        }
+
+        eventRevision += 1
+        messageRevisions[message.id] = eventRevision
+        if canPatchCache, var cached = cache[channelID],
+           let index = cached.firstIndex(where: { $0.id == message.id }) {
+            cached[index] = message
+            cache[channelID] = cached
+        }
+        if canPatchSearch { updateSearchResults(with: message) }
+        if canPatchDeferred {
+            deferredUpdates[message.id] = (message: message, revision: eventRevision)
+        } else if shouldRecordDeferred {
+            recordDeferredUpdate(message, revision: eventRevision)
+        }
+        if !preservesRenderedContent { embedFallback.invalidate(messageID: message.id) }
+        if selectedChannelID == channelID { showCachedMessages(in: channelID) }
+    }
+
+    private func freshestStoredMessage(id: Int, channelID: String) -> Message? {
+        if let result = searchResults?.first(where: { $0.id == id }) { return result }
+        return cache[channelID]?.first(where: { $0.id == id })
+    }
+
+    private func reconcileReactionResponse(messageID: Int, channelID: String, api: APIClient, session: UUID) async {
+        guard sessionID == session, hasReactionRecoveryCopy(messageID: messageID, channelID: channelID) else { return }
+        do {
+            let revisionBeforeFetch = messageRevisions[messageID] ?? 0
+            let reactions = try await api.reactions(messageID: messageID)
+            guard sessionID == session,
+                  (messageRevisions[messageID] ?? 0) == revisionBeforeFetch else { return }
+            applyRecoveredReactions(reactions, messageID: messageID, channelID: channelID)
+        } catch {
+            return
+        }
+    }
+
+    private func hasReactionRecoveryCopy(messageID: Int, channelID: String) -> Bool {
+        if let cached = cache[channelID]?.first(where: { $0.id == messageID }), !cached.isDeleted { return true }
+        if let result = searchResults?.first(where: { $0.id == messageID }), !result.isDeleted { return true }
+        if let deferred = deferredUpdates[messageID], !deferred.message.isDeleted { return true }
+        return false
+    }
+
+    private func applyRecoveredReactions(_ reactions: [MessageReaction], messageID: Int, channelID: String) {
+        var patchedTimeline = false
+        var patchedSearch = false
+        var patchedDeferred: Message?
+        if var cached = cache[channelID],
+           let index = cached.firstIndex(where: { $0.id == messageID }),
+           !cached[index].isDeleted {
+            cached[index].reactions = reactions
+            cache[channelID] = cached
+            patchedTimeline = true
+        }
+        if var results = searchResults,
+           let index = results.firstIndex(where: { $0.id == messageID }),
+           !results[index].isDeleted {
+            results[index].reactions = reactions
+            searchResults = results
+            patchedSearch = true
+        }
+        if let deferred = deferredUpdates[messageID], !deferred.message.isDeleted {
+            var message = deferred.message
+            message.reactions = reactions
+            patchedDeferred = message
+        }
+        guard patchedTimeline || patchedSearch || patchedDeferred != nil else { return }
+        eventRevision += 1
+        messageRevisions[messageID] = eventRevision
+        if let patchedDeferred {
+            deferredUpdates[messageID] = (message: patchedDeferred, revision: eventRevision)
+        }
+        if patchedTimeline, selectedChannelID == channelID { showCachedMessages(in: channelID) }
     }
 
     private var isReadingSelectedChannel: Bool {
@@ -536,9 +693,78 @@ final class ChatStore: ObservableObject {
         return firstPageCount
     }
 
+    private enum ResponseMessageSource {
+        case rest
+        case cache
+        case deferred
+    }
+
+    private func sameRenderedContent(_ a: Message, _ b: Message) -> Bool {
+        var x = b
+        x.reactions = a.reactions
+        x.channel = a.channel
+        return x == a
+    }
+
+    private func reconcileResponseMessage(
+        _ row: Message,
+        channelID: String,
+        startedAt revision: Int
+    ) -> (message: Message, source: ResponseMessageSource) {
+        if (messageRevisions[row.id] ?? 0) > revision,
+           let cached = cache[channelID]?.first(where: { $0.id == row.id }) {
+            return (cached, .cache)
+        }
+        if let deferred = deferredUpdates[row.id], shouldPreferDeferred(deferred, for: row.id) {
+            return (deferred.message, .deferred)
+        }
+        return (row, .rest)
+    }
+
+    private func shouldPreferDeferred(_ deferred: (message: Message, revision: Int), for messageID: Int) -> Bool {
+        guard let loadedRevision = loadedRevisions[messageID] else { return true }
+        return deferred.revision > loadedRevision
+    }
+
+    private func recordDeferredUpdate(_ message: Message, revision: Int) {
+        if deferredUpdates[message.id] == nil {
+            deferredUpdateOrder.append(message.id)
+        }
+        deferredUpdates[message.id] = (message: message, revision: revision)
+        while deferredUpdateOrder.count > Self.maximumDeferredUpdates {
+            let oldest = deferredUpdateOrder.removeFirst()
+            deferredUpdates[oldest] = nil
+        }
+    }
+
+    private func removeDeferredUpdate(for messageID: Int) {
+        guard deferredUpdates.removeValue(forKey: messageID) != nil else { return }
+        deferredUpdateOrder.removeAll { $0 == messageID }
+    }
+
     private func mergeREST(_ incoming: [Message], channelID: String, startedAt revision: Int) {
-        let eligible = incoming.filter { (messageRevisions[$0.id] ?? 0) <= revision }
-        cache[channelID] = TimelineRules.merge(cache[channelID] ?? [], with: eligible)
+        let existing = cache[channelID] ?? []
+        var eligible: [Message] = []
+        var replacedMessageIDs: Set<Int> = []
+        for row in incoming {
+            let reconciled = reconcileResponseMessage(row, channelID: channelID, startedAt: revision)
+            if case .rest = reconciled.source,
+               let current = existing.first(where: { $0.id == row.id }),
+               !sameRenderedContent(current, reconciled.message) {
+                replacedMessageIDs.insert(row.id)
+            }
+            if case .deferred = reconciled.source, reconciled.message.isDeleted { continue }
+            eligible.append(reconciled.message)
+        }
+        cache[channelID] = TimelineRules.merge(existing, with: eligible)
+        for messageID in replacedMessageIDs.sorted() {
+            eventRevision += 1
+            messageRevisions[messageID] = eventRevision
+        }
+        for row in incoming {
+            loadedRevisions[row.id] = eventRevision
+            removeDeferredUpdate(for: row.id)
+        }
     }
 
     private func showCachedMessages(in channelID: String) {
@@ -611,31 +837,60 @@ final class ChatStore: ObservableObject {
         return output
     }
 
+    private func updateSearchResults(with message: Message) {
+        guard var results = searchResults, let index = results.firstIndex(where: { $0.id == message.id }) else { return }
+        if message.isDeleted { results.remove(at: index) } else { results[index] = message }
+        searchResults = results
+    }
+
+    private func applyMessageUpdate(_ message: Message, isCreatedEvent: Bool = false) {
+        let id = message.channel.id
+        guard let index = channels.firstIndex(where: { $0.id == id }) else { refresh(); return }
+        eventRevision += 1
+        messageRevisions[message.id] = eventRevision
+        let cachedCopy = cache[id]?.first(where: { $0.id == message.id })
+        var shouldInvalidateFallback = true
+        if let cachedCopy {
+            shouldInvalidateFallback = !sameRenderedContent(cachedCopy, message)
+        } else if let searchCopy = searchResults?.first(where: { $0.id == message.id }) {
+            shouldInvalidateFallback = !sameRenderedContent(searchCopy, message)
+        }
+        if shouldInvalidateFallback { embedFallback.invalidate(messageID: message.id) }
+        let known = cachedCopy != nil
+        if isCreatedEvent || known {
+            cache[id] = TimelineRules.merge(cache[id] ?? [], with: [message])
+            if isCreatedEvent { removeDeferredUpdate(for: message.id) }
+        } else {
+            recordDeferredUpdate(message, revision: eventRevision)
+        }
+        updateSearchResults(with: message)
+        if selectedChannelID == id { showCachedMessages(in: id) }
+        if isCreatedEvent {
+            channels[index].latestMessageID = max(channels[index].latestMessageID ?? 0, message.id)
+        }
+        let isNew = isCreatedEvent && !known && seenEvents.insert(message.id).inserted
+        let isReading = selectedChannelID == id && isReadingSelectedChannel
+        if isNew {
+            if message.profile.id != profile?.id && message.id > (channels[index].membership?.latestReadMessageID ?? 0) {
+                channels[index].membership?.unreadCount += 1
+            }
+            if TimelineRules.shouldNotify(message: message, channel: channels[index], currentProfileID: profile?.id, isReadingChannel: isReading, target: notifications.target) {
+                notifications.schedule(messageID: message.id, channelID: id, channelName: channels[index].name, sender: message.displayName, body: message.text)
+            }
+        }
+        if isReading { Task { await markSelectedChannelRead(expectedChannelID: id) } }
+    }
+
     private func receive(_ event: RealtimeEvent) {
         if event.name == "message_created" || event.name == "message_updated" {
             do {
                 let message = try APIJSON.decoder().decode(Message.self, from: event.payload)
-                let id = message.channel.id
-                guard let index = channels.firstIndex(where: { $0.id == id }) else { refresh(); return }
-                eventRevision += 1
-                messageRevisions[message.id] = eventRevision
-                embedFallback.invalidate(messageID: message.id)
-                let known = cache[id]?.contains(where: { $0.id == message.id }) == true
-                cache[id] = TimelineRules.merge(cache[id] ?? [], with: [message])
-                if selectedChannelID == id { showCachedMessages(in: id) }
-                channels[index].latestMessageID = max(channels[index].latestMessageID ?? 0, message.id)
-                let isNew = event.name == "message_created" && !known && seenEvents.insert(message.id).inserted
-                let isReading = selectedChannelID == id && isReadingSelectedChannel
-                if isNew {
-                    if message.profile.id != profile?.id && message.id > (channels[index].membership?.latestReadMessageID ?? 0) {
-                        channels[index].membership?.unreadCount += 1
-                    }
-                    if TimelineRules.shouldNotify(message: message, channel: channels[index], currentProfileID: profile?.id, isReadingChannel: isReading, target: notifications.target) {
-                        notifications.schedule(messageID: message.id, channelID: id, channelName: channels[index].name, sender: message.displayName, body: message.text)
-                    }
-                }
-                if isReading { Task { await markSelectedChannelRead(expectedChannelID: id) } }
+                applyMessageUpdate(message, isCreatedEvent: event.name == "message_created")
             } catch { errorMessage = "受信したメッセージを読み込めませんでした。再読み込みしてください。" }
+        } else if ReactionRules.reactionEventNames.contains(event.name) {
+            if let message = ReactionRules.message(fromReactionEventPayload: event.payload) {
+                applyMessageUpdate(message)
+            }
         } else if ["channels_updated", "subscribed", "channel_archived", "channel_unarchived", "member_joined", "member_leaved", "authority_updated"].contains(event.name) {
             refresh()
         } else if event.name == "profile_updated" {
@@ -681,7 +936,8 @@ final class ChatStore: ObservableObject {
         imageTasks.values.forEach { $0.cancel() }; imageTasks = [:]
         client = nil; credential = nil; channels = []; messages = []; cache = [:]; drafts = [:]; imagesByChannel = [:]; composerImages = []; confirmedTails = [:]
         pinnedChannelIDs = []
-        pendingSends = [:]; seenEvents = []; messageRevisions = [:]; eventRevision = 0; profile = nil; selectedChannelID = nil
+        pendingSends = [:]; seenEvents = []; messageRevisions = [:]; loadedRevisions = [:]; eventRevision = 0; reactionInFlight = []; profile = nil; selectedChannelID = nil
+        deferredUpdates = [:]; deferredUpdateOrder = []
         draft = ""; channelSearch = ""; errorMessage = nil; unreadOnly = false
         isSignedIn = false; isSending = false; isLoadingMessages = false; isLoadingMore = false
     }

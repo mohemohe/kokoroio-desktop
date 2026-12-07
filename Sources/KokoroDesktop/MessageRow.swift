@@ -6,9 +6,13 @@ import Textual
 struct MessageRow: View {
     let message: Message
     var isGrouped = false
+    var currentProfileID: String? = nil
+    var onToggleReaction: (String) -> Void = { _ in }
+    var onAddReaction: (String) -> Void = { _ in }
 
     @Environment(\.appFontScale) private var fontScale
     @State private var isHovered = false
+    @State private var isPickerPresented = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -51,6 +55,14 @@ struct MessageRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     MessageEmbedsView(message: message)
+                    if ReactionRules.canReact(to: message) && !message.reactions.isEmpty {
+                        MessageReactionsView(
+                            message: message,
+                            currentProfileID: currentProfileID,
+                            onToggle: onToggleReaction,
+                            onAdd: onAddReaction
+                        )
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -58,6 +70,11 @@ struct MessageRow: View {
         .padding(.horizontal, 26)
         .padding(.vertical, isGrouped ? 3 : 9)
         .background(isHovered ? Color.primary.opacity(0.025) : .clear)
+        .overlay(alignment: .topTrailing) {
+            if ReactionRules.canReact(to: message) {
+                reactionPickerOverlay
+            }
+        }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .contextMenu {
@@ -67,8 +84,44 @@ struct MessageRow: View {
                 NSPasteboard.general.setString(message.text, forType: .string)
             }
             .disabled(message.isDeleted)
+            if ReactionRules.canReact(to: message) {
+                Button("リアクションを追加…", systemImage: "face.smiling") {
+                    isPickerPresented = true
+                }
+            }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private var shouldShowHoverAddButton: Bool {
+        ReactionRules.canReact(to: message)
+            && (isPickerPresented || (message.reactions.isEmpty && isHovered))
+    }
+
+    private var reactionPickerOverlay: some View {
+        Button {
+            isPickerPresented = true
+        } label: {
+            ReactionAddIcon(size: 11)
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .background(.regularMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
+        .opacity(shouldShowHoverAddButton ? 1 : 0)
+        .allowsHitTesting(shouldShowHoverAddButton)
+        .accessibilityHidden(!shouldShowHoverAddButton)
+        .help("リアクションを追加")
+        .accessibilityLabel("リアクションを追加")
+        .popover(isPresented: $isPickerPresented, arrowEdge: .bottom) {
+            EmojiPickerView { emoji in
+                isPickerPresented = false
+                onAddReaction(emoji)
+            }
+        }
+        .padding(.top, 4)
+        .padding(.trailing, 10)
     }
 
     private var markdownSource: String {
