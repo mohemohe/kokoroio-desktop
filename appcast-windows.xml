@@ -1,9 +1,19 @@
-<?xml version='1.0' encoding='UTF-8'?>
-<rss version="2.0">
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Kokoro Desktop Updates (Windows)</title>
         <link>https://github.com/mohemohe/kokoroio-desktop</link>
         <description>Published stable updates for Kokoro Desktop</description>
         <language>ja</language>
+        <item>
+            <title>Kokoro Desktop 0.1.9</title>
+            <link>https://github.com/mohemohe/kokoroio-desktop/releases/tag/v0.1.9</link>
+            <sparkle:releaseNotesLink>https://github.com/mohemohe/kokoroio-desktop/releases/tag/v0.1.9</sparkle:releaseNotesLink>
+            <sparkle:version>0.1.9</sparkle:version>
+            <sparkle:shortVersionString>0.1.9</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>10.0.17763</sparkle:minimumSystemVersion>
+            <pubDate>Wed, 09 Dec 2026 03:07:50 +0000</pubDate>
+            <enclosure url="https://github.com/mohemohe/kokoroio-desktop/releases/download/v0.1.9/KokoroDesktop-0.1.9-windows-x64-setup.exe" length="33906146" type="application/octet-stream" sparkle:edSignature="7dBx8t8V2BSd9jioFPfI9QPgRHnL/D4srHPKSc+2x/p4mAQ9d+IxuSWwUrG1426EPK2mCK0ogqr3Z5goeAh+Cg==" sparkle:os="windows-x64" sparkle:installerArguments="/SILENT /SP- /NOICONS" />
+        </item>
     </channel>
 </rss>

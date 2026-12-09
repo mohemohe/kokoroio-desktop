@@ -1,9 +1,19 @@
-<?xml version='1.0' encoding='UTF-8'?>
-<rss version="2.0">
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Kokoro Desktop Updates (macOS)</title>
         <link>https://github.com/mohemohe/kokoroio-desktop</link>
         <description>Published stable updates for Kokoro Desktop</description>
         <language>ja</language>
+        <item>
+            <title>Kokoro Desktop 0.1.9</title>
+            <link>https://github.com/mohemohe/kokoroio-desktop/releases/tag/v0.1.9</link>
+            <sparkle:releaseNotesLink>https://github.com/mohemohe/kokoroio-desktop/releases/tag/v0.1.9</sparkle:releaseNotesLink>
+            <sparkle:version>14</sparkle:version>
+            <sparkle:shortVersionString>0.1.9</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <pubDate>Wed, 09 Dec 2026 03:07:50 +0000</pubDate>
+            <enclosure url="https://github.com/mohemohe/kokoroio-desktop/releases/download/v0.1.9/KokoroDesktop-0.1.9-universal.dmg" length="11836899" type="application/octet-stream" sparkle:edSignature="idKilsW/6SWt9z9YCJ6eZXZK73mgp137YCOQeyRhDN4iZCd2spe57XLKnODFLFj8F5UD9vlT9pZ5sUr2rp19Bw==" sparkle:os="macos" />
+        </item>
     </channel>
 </rss>
